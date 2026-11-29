@@ -26,6 +26,12 @@ from . import config as C
 RULES = ('first_sale', 'never_sold', 'weak_seller', 'zombie', 'lc_return', 'lc_draft')
 ACTION = {'first_sale': 'tag_winner', 'never_sold': 'draft', 'weak_seller': 'to_last_chance',
           'zombie': 'to_last_chance', 'lc_return': 'back_to_winners', 'lc_draft': 'draft_last_chance'}
+if C.LC_MODE == 'in_testing':      # single campaign: the product keeps serving in Testing, only its class changes
+    ACTION.update({'first_sale': 'tag_winner_stay_in_testing', 'weak_seller': 'mark_last_chance_stay_in_testing',
+                   'zombie': 'mark_last_chance_stay_in_testing', 'lc_return': 'mark_winner_stay_in_testing'})
+elif C.LC_MODE == 'draft':         # no Last Chance stage
+    ACTION.update({'weak_seller': 'draft_winner', 'zombie': 'draft_winner'})
+EPS = 1e-6                         # money sums are floats (day shares): "> cap" must not fire on a rounding hair
 
 
 @dataclass
@@ -75,12 +81,31 @@ def spend_between(daily, d0, d1):
     return sum(v for d, v in daily.items() if d0 <= d <= d1)
 
 
-def role(p):
+def role(p, sales=None):
+    """last_chance / winner / testing. Single-campaign mode: winner = >= 1 eligible new-setup sale (the tag is only an
+    identifier - a w_campaign tag without a sale is a TEST product). Otherwise by tag (LolaLooks, unchanged)."""
     if C.LC_TAG in p.tags:
         return 'last_chance'
+    if C.SINGLE_CAMPAIGN:
+        return 'winner' if sales else 'testing'
     if C.WINNER_TAG in p.tags:
         return 'winner'
     return 'testing'
+
+
+def label_mismatches(products, sales, run):
+    """Single-campaign mode: active products whose w_campaign tag disagrees with their sales.
+    -> {'tag_without_sale': [pid], 'sale_without_tag': [pid]} (the second is fixed by first_sale in the same run)."""
+    out = {'tag_without_sale': [], 'sale_without_tag': []}
+    for p in products:
+        if p.status != 'ACTIVE' or C.LC_TAG in p.tags:
+            continue
+        s = [d for d in sales.get(p.pid, ()) if d <= run]
+        if C.WINNER_TAG in p.tags and not s:
+            out['tag_without_sale'].append(p.pid)
+        elif s and C.WINNER_TAG not in p.tags:
+            out['sale_without_tag'].append(p.pid)
+    return out
 
 
 def winners_anchor(p, sales):
@@ -100,8 +125,8 @@ def eval_testing(p, sales, spend, clicks, run):
     sp = spend_between(spend, d0, run)
     ck = spend_between(clicks, d0, run)
     allow = min(p.price / C.NEVER_SOLD_PRICE_DIV, C.NEVER_SOLD_CAP_GBP) if p.price > 0 else C.NEVER_SOLD_CAP_GBP
-    if sp > allow or ck >= C.NEVER_SOLD_CLICKS:
-        why = (f'spend {C.STORE_CURRENCY} {sp:.2f} > {C.STORE_CURRENCY} {allow:.2f}' if sp > allow else f'{ck:.0f} clicks >= {C.NEVER_SOLD_CLICKS}')
+    if sp > allow + EPS or ck >= C.NEVER_SOLD_CLICKS:
+        why = (f'spend {C.STORE_CURRENCY} {sp:.2f} > {C.STORE_CURRENCY} {allow:.2f}' if sp > allow + EPS else f'{ck:.0f} clicks >= {C.NEVER_SOLD_CLICKS}')
         return Decision('never_sold', p.pid, p.handle, f'never sold; {why} ({C.NEVER_SOLD_LOOKBACK_D}d)',
                         {'spend_gbp': round(sp, 2), 'clicks': round(ck, 1), 'allowance_gbp': round(allow, 2)})
     return None
@@ -116,14 +141,14 @@ def eval_winner(p, sales, spend, run):
         for n in C.WEAK_WINDOWS_D:                                   # 3a, 3b
             if anchor <= run - datetime.timedelta(days=n):
                 sp = spend_between(spend, run - datetime.timedelta(days=n - 1), run)
-                if sp >= half:
+                if sp >= half - EPS:
                     return Decision('weak_seller', p.pid, p.handle,
                                     f'no sale in {n}d (anchor {anchor}); {n}d spend {C.STORE_CURRENCY} {sp:.2f} >= price/2 {C.STORE_CURRENCY} {half:.2f}',
                                     {**det, 'window': f'{n}d', 'spend_gbp': round(sp, 2), 'threshold_gbp': round(half, 2)})
         if anchor < run:                                             # 3c: the (up to) 30 days after the anchor
             end = min(anchor + datetime.timedelta(days=C.WEAK_SINCE_SALE_D), run)
             sp = spend_between(spend, anchor + datetime.timedelta(days=1), end)
-            if sp >= half:
+            if sp >= half - EPS:
                 return Decision('weak_seller', p.pid, p.handle,
                                 f'no sale since {anchor}; spend since {C.STORE_CURRENCY} {sp:.2f} >= price/2 {C.STORE_CURRENCY} {half:.2f}',
                                 {**det, 'window': f'since-anchor(<= {C.WEAK_SINCE_SALE_D}d)', 'spend_gbp': round(sp, 2),
@@ -147,7 +172,7 @@ def eval_last_chance(p, sales, spend, run):
                         {'lc_entry': entry.isoformat(), 'rescue_sale': post[0].isoformat()})
     sp = spend_between(spend, entry + datetime.timedelta(days=1), run)
     allow = min(p.price / C.LC_PRICE_DIV, C.LC_CAP_GBP) if p.price > 0 else C.LC_CAP_GBP
-    if sp > allow:
+    if sp > allow + EPS:
         return Decision('lc_draft', p.pid, p.handle, f'LC spend {C.STORE_CURRENCY} {sp:.2f} > {C.STORE_CURRENCY} {allow:.2f}, no sale since {entry}',
                         {'lc_entry': entry.isoformat(), 'spend_gbp': round(sp, 2), 'allowance_gbp': round(allow, 2)})
     return None
@@ -162,9 +187,11 @@ def evaluate(products, sales, spend, clicks, run):
             continue
         s = sorted(d for d in sales.get(p.pid, ()) if d <= run)
         sp = spend.get(p.pid, {})
-        r = role(p)
+        r = role(p, s)
         if r == 'testing':
             d = eval_testing(p, s, sp, clicks.get(p.pid, {}), run)
+        elif r == 'winner' and C.SINGLE_CAMPAIGN and C.WINNER_TAG not in p.tags:
+            d = eval_testing(p, s, sp, clicks.get(p.pid, {}), run)     # sold but not tagged yet -> first_sale (tag only)
         elif r == 'winner':
             d = eval_winner(p, s, sp, run)
         else:

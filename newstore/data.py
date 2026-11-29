@@ -62,6 +62,49 @@ def align_to_uk(rows, hourly, fx):
     return ({k: dict(v) for k, v in spend.items()}, {k: dict(v) for k, v in clicks.items()})
 
 
+def label_served(nodes, value, index='INDEX1'):
+    """Would a product whose custom label <index> = `value` be INCLUDED by this asset group listing filter?
+    nodes: [{'id', 'parent', 'type', 'index', 'value'}] (value None = "everything else" of that dimension).
+    True / False, or None when the tree is not one this check understands (then the caller must treat it as NOT served).
+    Understood: a single root UNIT_INCLUDED / UNIT_EXCLUDED, or a root SUBDIVISION on custom label <index> whose
+    children are all units (the Everly / LolaLooks feed-only shape)."""
+    if not nodes:
+        return None
+    roots = [n for n in nodes if not n.get('parent')]
+    if len(roots) != 1:
+        return None
+    root = roots[0]
+    if root['type'] == 'UNIT_INCLUDED':
+        return True
+    if root['type'] == 'UNIT_EXCLUDED':
+        return False
+    kids = [n for n in nodes if n.get('parent') == root['id']]
+    if not kids or any(k['type'] not in ('UNIT_INCLUDED', 'UNIT_EXCLUDED') or k.get('index') != index for k in kids):
+        return None
+    v = str(value).strip().lower()
+    exact = [k for k in kids if k.get('value') is not None and str(k['value']).strip().lower() == v]
+    other = [k for k in kids if k.get('value') is None]
+    pick = exact[0] if exact else (other[0] if other else None)
+    return None if pick is None else pick['type'] == 'UNIT_INCLUDED'
+
+
+def fetch_testing_tree(ads):
+    """The Testing asset group's listing filter as label_served nodes (1 searchStream op). Read only."""
+    ag = C.TESTING_AG_ID
+    out = []
+    for x in ads.stream("SELECT asset_group_listing_group_filter.id, asset_group_listing_group_filter.type, "
+                        "asset_group_listing_group_filter.parent_listing_group_filter, "
+                        "asset_group_listing_group_filter.case_value.product_custom_attribute.index, "
+                        "asset_group_listing_group_filter.case_value.product_custom_attribute.value "
+                        f"FROM asset_group_listing_group_filter WHERE asset_group.id = {int(ag)}"):
+        f = x['assetGroupListingGroupFilter']
+        ca = (f.get('caseValue') or {}).get('productCustomAttribute') or {}
+        parent = f.get('parentListingGroupFilter')
+        out.append({'id': str(f['id']), 'parent': parent.split('~')[-1] if parent else None, 'type': f['type'],
+                    'index': ca.get('index'), 'value': ca.get('value')})
+    return out
+
+
 def pid_of_item(item_id):
     """shopify_ZZ_<product>_<variant> (any case) -> product id; None for other ids."""
     parts = str(item_id).split('_')
@@ -82,7 +125,9 @@ def credit_reason(o):
     share = sub / lst                                             # product revenue after discounts / list price
     codes = [str(c).upper() for c in (o.get('discount_codes') or [])]
     titles = [str(t).lower() for t in (o.get('discount_titles') or [])]
-    credit = any(c.startswith(C.CREDIT_CODE_PREFIX) for c in codes) or any(t.startswith(C.CREDIT_TITLE_PREFIX) for t in titles)
+    otags = {str(t).lower() for t in (o.get('tags') or [])}
+    credit = (any(c.startswith(C.CREDIT_CODE_PREFIX) for c in codes) or any(t.startswith(C.CREDIT_TITLE_PREFIX) for t in titles)
+              or bool(otags & C.CREDIT_ORDER_TAGS))      # Whop checkout tags credit-paid orders 'store_credit'
     if credit and (1 - share) >= C.CREDIT_MAIN_SHARE:
         return f'store credit covered {1 - share:.0%} of list price'
     if share < C.MIN_REVENUE_SHARE:
@@ -98,14 +143,9 @@ def _ts(s):
     return datetime.datetime.fromisoformat(str(s).replace('Z', '+00:00'))
 
 
-def sales_by_product(orders, cutover=None):
-    """{pid: [UK date of processedAt, one per order]} - NEW-SETUP sales only (owner 2026-11-15 19:16): processed at or
-    after `cutover` (default config.CUTOVER) and never a copy of an old-store order (tag old-order / old-order-#...).
-    processedAt, not createdAt. Cancelled and test orders never count. A line that brought in GBP 0 (exchange /
-    replacement / 100% discount) is not a sale. Store-credit orders (credit_reason) never count.
-    cutover=False switches the new-setup filter off (tests only)."""
+def _eligible(orders, cutover=None):
+    """Yield (order, NY/store day, factor, product lines) for every order that counts as a NEW-SETUP sale."""
     cut = None if cutover is False else _ts(cutover or C.CUTOVER)
-    out = collections.defaultdict(set)
     for o in orders:
         if is_excluded_order(o):
             continue
@@ -118,10 +158,32 @@ def sales_by_product(orders, cutover=None):
         line_sum = sum(li['amount'] for li in lines)
         sub = o.get('subtotal')
         factor = (sub / line_sum) if (sub is not None and line_sum > 0) else 1.0
+        yield o, day, factor, lines
+
+
+def sales_by_product(orders, cutover=None):
+    """{pid: [UK date of processedAt, one per order]} - NEW-SETUP sales only (owner 2026-11-15 19:16): processed at or
+    after `cutover` (default config.CUTOVER) and never a copy of an old-store order (tag old-order / old-order-#...).
+    processedAt, not createdAt. Cancelled and test orders never count. A line that brought in GBP 0 (exchange /
+    replacement / 100% discount) is not a sale. Store-credit orders (credit_reason) never count.
+    cutover=False switches the new-setup filter off (tests only)."""
+    out = collections.defaultdict(set)
+    for o, day, factor, lines in _eligible(orders, cutover):
         for li in lines:
             if li['amount'] * factor > 0.009:
                 out[li['pid']].add((day, o['id']))
     return {pid: sorted(d for d, _ in v) for pid, v in out.items()}
+
+
+def revenue_by_product(orders, cutover=None):
+    """{pid: product revenue in store money after order discounts} over the same eligible orders as sales_by_product
+    (report / dry-run ROAS only - no rule reads it). Refunds are not deducted (same as the sales count)."""
+    out = collections.defaultdict(float)
+    for o, day, factor, lines in _eligible(orders, cutover):
+        for li in lines:
+            if li['amount'] * factor > 0.009:
+                out[li['pid']] += li['amount'] * factor
+    return dict(out)
 
 
 # ======================================================================= Google Ads (778)

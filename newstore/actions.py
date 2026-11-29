@@ -1,6 +1,6 @@
 # newstore/actions.py - Shopify writes for the new-store rules. Only called when the run is LIVE (NS_LIVE=1 + --live).
-# Tags + the custom_label_1 metafield (mm-google-shopping, as the old engine writes it) + drafts. No Google Ads writes:
-# while the Winners / Last Chance campaign ids are empty nothing is moved through listing trees.
+# Tags + the custom_label_1 metafield (mm-google-shopping, as the old engine writes it) + drafts. NO Google Ads writes, ever.
+# Single-campaign mode (Everly): the label is written only when the Testing listing filter serves it (_label).
 from . import config as C
 
 _TAGS = ('mutation($id:ID!,$add:[String!]!,$rm:[String!]!){tagsAdd(id:$id,tags:$add){userErrors{message}} '
@@ -47,20 +47,39 @@ def draft(shop, pid, rm=()):
     return tags(shop, pid, [], list(rm)) if (r == 'ok' and rm) else r
 
 
-def apply(shop, d, product, run):
-    """Write one decision. Label first: feed routing follows custom_label_1, so a half-done move is repaired next run."""
+def _label(shop, pid, value, served):
+    """Write the routing label - except in single-campaign mode when the Testing listing filter does not serve `value`
+    (served[value] is not True): then nothing is written and 'ok' is returned, so the identifier tags still go on and the
+    product is never taken out of Testing. `served` = {label value: True/False/None} from the run's Testing-tree check."""
+    if C.SINGLE_CAMPAIGN and (served or {}).get(value) is not True:
+        return 'ok'
+    return set_label(shop, pid, value)
+
+
+def label_note(value, served):
+    """Text for the run log: was the label written or skipped?"""
+    if C.SINGLE_CAMPAIGN and (served or {}).get(value) is not True:
+        return f'label {value} SKIPPED (Testing filter does not serve it) - tags only'
+    return f'label {value}'
+
+
+def apply(shop, d, product, run, served=None):
+    """Write one decision. Label first: feed routing follows custom_label_1, so a half-done move is repaired next run.
+    Never writes to Google Ads. Single-campaign mode: never writes a label the Testing filter excludes (see _label)."""
     today = run.isoformat()
     old_lc = [t for t in product.tags if t.startswith(C.LC_STAMP)]
     old_w = [t for t in product.tags if t.startswith(C.W_STAMP)]
     if d.rule == 'first_sale':
-        r = set_label(shop, d.pid, C.WINNER_TAG)
+        r = _label(shop, d.pid, C.WINNER_TAG, served)
         return r if r != 'ok' else tags(shop, d.pid, [C.WINNER_TAG, C.W_STAMP + d.detail['last_sale']], old_w)
+    if d.rule in ('weak_seller', 'zombie') and C.LC_MODE == 'draft':
+        return draft(shop, d.pid, rm=[C.WINNER_TAG])
     if d.rule in ('weak_seller', 'zombie'):
-        r = set_label(shop, d.pid, C.LC_TAG)
+        r = _label(shop, d.pid, C.LC_TAG, served)
         return r if r != 'ok' else tags(shop, d.pid, [C.LC_TAG, C.LOST_TAG, C.LC_STAMP + today],
                                         [C.WINNER_TAG] + old_lc + old_w)
     if d.rule == 'lc_return':
-        r = set_label(shop, d.pid, C.WINNER_TAG)
+        r = _label(shop, d.pid, C.WINNER_TAG, served)
         grad = [t for t in product.tags if t.startswith('lc_grad:')]
         return r if r != 'ok' else tags(shop, d.pid, [C.WINNER_TAG, C.W_STAMP + d.detail['rescue_sale']],
                                         [C.LC_TAG, C.LOST_TAG] + old_lc + old_w + grad)

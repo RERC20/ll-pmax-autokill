@@ -22,14 +22,53 @@ from . import actions, config as C, data, notify, rules   # noqa: E402
 EXAMPLES = 10
 
 
-def run(run_date=None, live=False, json_out=None, fx_raw=None):
+def testing_serves(ads):
+    """Single-campaign mode: does the Testing listing filter serve the w_campaign / lc_campaign labels?
+    -> ({label: True/False/None}, note). Any read problem = None for both (= label writes skipped, tags still written)."""
+    try:
+        nodes = data.fetch_testing_tree(ads)
+    except Exception as ex:                      # noqa: BLE001
+        return {C.WINNER_TAG: None, C.LC_TAG: None}, f'Testing filter read failed ({type(ex).__name__}) - label writes skipped'
+    served = {v: data.label_served(nodes, v) for v in (C.WINNER_TAG, C.LC_TAG)}
+    return served, f'Testing AG {C.TESTING_AG_ID} filter serves: ' + ', '.join(f'{k}={v}' for k, v in served.items())
+
+
+def product_table(products, sales, revenue, spend, decisions, run):
+    """One row per active product that has spend, a sale, a decision or a winner/LC tag (dry-run table)."""
+    dec = {d.pid: d for d in decisions}
+    rows = []
+    for p in products:
+        if p.status != 'ACTIVE':
+            continue
+        s = [d for d in sales.get(p.pid, ()) if d <= run]
+        sp = sum(v for d, v in spend.get(p.pid, {}).items() if d <= run)
+        d = dec.get(p.pid)
+        tagged = C.WINNER_TAG in p.tags or C.LC_TAG in p.tags
+        if not (s or sp > 0 or d or tagged):
+            continue
+        rev = revenue.get(p.pid, 0.0)
+        rows.append({'pid': p.pid, 'handle': p.handle, 'price': p.price, 'tag': ('lc_campaign' if C.LC_TAG in p.tags else
+                     'w_campaign' if C.WINNER_TAG in p.tags else ''), 'sales': len(s), 'last_sale': max(s).isoformat() if s else '',
+                     'revenue': round(rev, 2), 'spend': round(sp, 2), 'roas': round(rev / sp, 2) if sp > 0 else None,
+                     'class': rules.role(p, s), 'decision': d.rule if d else 'keep', 'action': d.action if d else '',
+                     'reason': d.reason if d else ''})
+    order = {'winner': 0, 'last_chance': 1, 'testing': 2}
+    rows.sort(key=lambda r: (order[r['class']], r['decision'] == 'keep', -r['spend']))
+    return rows
+
+
+def run(run_date=None, live=False, json_out=None, fx_raw=None, table_out=None):
     now_uk = datetime.datetime.now(data.UK)
     run_date = run_date or now_uk.date()
     live = live and C.LIVE
     print(f"== new-store engine == {run_date} | store {C.SHOPIFY_STORE} | Ads {C.GOOGLE_CUSTOMER_ID} | "
           f"{'LIVE' if live else 'DRY RUN (nothing written)'} | every {C.SCHEDULE_MINUTES} min")
-    print(f"   campaigns counted: {C.campaign_ids()} | routing: tag + custom_label_1 metafield -> feed label -> "
-          f"Winners/Last Chance listing filters (no listing-tree item moves)")
+    if C.SINGLE_CAMPAIGN:
+        print(f"   SINGLE-CAMPAIGN mode: metrics from Testing {C.campaign_ids()} only (Winners/LC ids ignored) | winner = "
+              f">= 1 eligible sale since {C.CUTOVER} | winners stay in Testing | Last Chance mode: {C.LC_MODE}")
+    else:
+        print(f"   campaigns counted: {C.campaign_ids()} | routing: tag + custom_label_1 metafield -> feed label -> "
+              f"Winners/Last Chance listing filters (no listing-tree item moves)")
     print(f"   new-setup sales only: processed >= {C.CUTOVER}, old-order copies ignored | zombie clock: "
           f"{'from Winners launch ' + C.WINNERS_LAUNCH_DATE if C.WINNERS_LAUNCH_DATE else 'OFF (Winners never enabled)'}")
     ads = data.Ads(cred)
@@ -37,6 +76,9 @@ def run(run_date=None, live=False, json_out=None, fx_raw=None):
     spend, clicks, sinfo = data.fetch_spend(ads, run_date, fx_raw)
     print(f"   spend: {sinfo['rows']} product-day rows, USD {sinfo['usd_total']:.2f} total, "
           f"1 USD = {C.STORE_CURRENCY} {sinfo['fx_latest']:.4f} ({'ECB' if C.STORE_CURRENCY != C.ACCOUNT_CURRENCY else 'same currency'}) | Google Ads ops this run: {ads.run_ops}")
+    served, tree_note = (testing_serves(ads) if C.SINGLE_CAMPAIGN else ({}, ''))
+    if tree_note:
+        print('   ' + tree_note)
     shop = data.Shop(cred)
     data.check_shop(shop)
     products = data.fetch_products(shop)
@@ -52,15 +94,30 @@ def run(run_date=None, live=False, json_out=None, fx_raw=None):
         print(f"   store-credit order ignored: {name} ({why})")
     if not products or not orders:
         raise RuntimeError('products or orders pull returned 0 - data glitch, nothing judged')
-    roles = {r: sum(1 for p in products if rules.role(p) == r) for r in ('testing', 'winner', 'last_chance')}
+    roles = {r: sum(1 for p in products if rules.role(p, [d for d in sales.get(p.pid, ()) if d <= run_date]) == r)
+             for r in ('testing', 'winner', 'last_chance')}
     print(f"   roles: {roles}")
+    mism, warnings = {}, []
+    if C.SINGLE_CAMPAIGN:
+        mism = rules.label_mismatches(products, sales, run_date)
+        print(f"   w_campaign tag vs sales: {len(mism['tag_without_sale'])} tagged without a sale (judged as TEST products), "
+              f"{len(mism['sale_without_tag'])} sold without the tag (first_sale tags them)")
+        n_w = sum(1 for p in products if C.WINNER_TAG in p.tags)
+        n_lc = sum(1 for p in products if C.LC_TAG in p.tags)
+        for lab, n in ((C.WINNER_TAG, n_w), (C.LC_TAG, n_lc)):
+            if served.get(lab) is not True and n:
+                warnings.append(f'{n} active products carry {lab} but the Testing filter does not serve it ({served.get(lab)}) '
+                                f'- they get NO impressions until the Testing listing filter includes {lab}')
+        for w in warnings:
+            print('   !! ' + w)
 
     decisions = rules.evaluate(products, sales, spend, clicks, run_date)
     allowed, blocked = rules.apply_caps(decisions)
     by_pid = {p.pid: p for p in products}
     report = {'run_date': run_date.isoformat(), 'live': live, 'store': C.SHOPIFY_STORE, 'account': C.GOOGLE_CUSTOMER_ID,
               'campaigns': C.campaign_ids(), 'spend': sinfo, 'roles': roles, 'google_ops_this_run': ads.run_ops,
-              'rules': {}}
+              'single_campaign': C.SINGLE_CAMPAIGN, 'lc_mode': C.LC_MODE, 'testing_serves': served,
+              'label_mismatches': mism, 'warnings': warnings, 'rules': {}}
     for r in rules.RULES:
         ds = [d for d in decisions if d.rule == r]
         report['rules'][r] = {'action': rules.ACTION[r], 'count': len(ds), 'cap': C.CAPS[r],
@@ -74,8 +131,24 @@ def run(run_date=None, live=False, json_out=None, fx_raw=None):
     results = {}
     if live:
         for d in allowed:
-            results[d.pid] = actions.apply(shop, d, by_pid[d.pid], run_date)
+            results[d.pid] = actions.apply(shop, d, by_pid[d.pid], run_date, served)
             print(f"   write {d.rule} {d.handle[:50]} -> {results[d.pid]}")
+    elif C.SINGLE_CAMPAIGN and allowed:
+        print('\n-- dry run: writes this run WOULD make (nothing written)')
+        for d in allowed:
+            lab = {'first_sale': C.WINNER_TAG, 'lc_return': C.WINNER_TAG}.get(d.rule)
+            if d.rule in ('weak_seller', 'zombie') and C.LC_MODE != 'draft':
+                lab = C.LC_TAG
+            print(f"   {d.rule:12} {d.handle[:50]:50} -> {d.action}" + (f" | {actions.label_note(lab, served)}" if lab else ''))
+    if table_out:
+        revenue = data.revenue_by_product(orders)
+        rows = product_table(products, sales, revenue, spend, decisions, run_date)
+        import csv
+        with open(table_out, 'w', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ['pid'])
+            w.writeheader(); w.writerows(rows)
+        print(f"\nproduct table ({len(rows)} rows: spend, sale, decision or tag) -> {table_out}")
+        report['table_rows'] = len(rows)
     report['writes'] = results
     if json_out:
         with open(json_out, 'w', encoding='utf-8') as f:
@@ -89,13 +162,14 @@ def main(argv=None):
     ap.add_argument('--live', action='store_true', help='write (also needs NS_LIVE=1)')
     ap.add_argument('--run-date')
     ap.add_argument('--json')
+    ap.add_argument('--table', help='write a per-product CSV (product, sales, spend, ROAS, class, decision)')
     ap.add_argument('--no-telegram', action='store_true', help='do not send the Telegram run report')
     a = ap.parse_args(argv)
     if a.live and not C.LIVE:
         print('--live given but NS_LIVE is not 1: running DRY')
     tg = C.TELEGRAM and not a.no_telegram
     try:
-        report = run(datetime.date.fromisoformat(a.run_date) if a.run_date else None, a.live, a.json)
+        report = run(datetime.date.fromisoformat(a.run_date) if a.run_date else None, a.live, a.json, table_out=a.table)
     except Exception as ex:
         if tg:
             notify.send(cred, notify.failure(ex))

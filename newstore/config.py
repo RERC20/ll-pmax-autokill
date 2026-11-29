@@ -41,8 +41,36 @@ LC_CAMPAIGN_ID = _env('LC_CAMPAIGN_ID', '')
 LC_AG_ID = _env('LC_AG_ID', '')
 
 
+# ---- SINGLE-CAMPAIGN mode (Everly, owner 2026-11-30: "make it one campaign ... keep the winners in Testing") --------
+# NS_SINGLE_CAMPAIGN=1:
+#   * every per-product metric (spend, clicks) is read from the Testing campaign ONLY - the Winners / Last Chance ids
+#     are ignored even when set (no reads, no routing to them);
+#   * a product's class comes from its SALES, not its tag: >= 1 eligible new-setup sale (sales_by_product, processed at
+#     or after CUTOVER) = winner -> winner rules; 0 sales = test product -> test rules (a w_campaign tag without a sale
+#     gives NO winner treatment and is reported as a mismatch);
+#   * winners STAY in Testing: the routing label (custom_label_1 metafield) is written only when the Testing listing
+#     filter SERVES that value (checked every run, 1 read). If Testing excludes it (or the check fails) the label write
+#     is skipped and only the identifier tags are written, so the engine can never take a product out of Testing;
+#   * Last Chance per LC_MODE (below).
+# Default 0 = LolaLooks behaviour, unchanged.
+SINGLE_CAMPAIGN = _env('SINGLE_CAMPAIGN', '0') == '1'
+# What "demote to Last Chance" means (weak_seller / zombie):
+#   campaign   - lc_campaign tag + label; the LC campaign's listing filter picks it up (LolaLooks; default when not single)
+#   in_testing - same lc_campaign tag + label as an identifier only; the product keeps serving in Testing and the Last
+#                Chance rules run unchanged on its Testing spend (rescue sale -> back to winner; spend since entry >
+#                min(price / 2, LC_CAP) with no sale -> draft). Default in single-campaign mode. OWNER TO CONFIRM.
+#   draft      - no Last Chance stage: weak_seller / zombie draft the product straight away.
+LC_MODE = _env('LC_MODE', 'in_testing' if SINGLE_CAMPAIGN else 'campaign')
+if LC_MODE not in ('campaign', 'in_testing', 'draft'):
+    raise ValueError(f'NS_LC_MODE={LC_MODE!r} - expected campaign / in_testing / draft')
+if SINGLE_CAMPAIGN and LC_MODE == 'campaign':
+    raise ValueError('NS_SINGLE_CAMPAIGN=1 cannot use NS_LC_MODE=campaign (there is no Last Chance campaign)')
+
+
 def campaign_ids():
-    """The 778 campaigns whose spend counts (Testing + Winners/Last Chance once they exist)."""
+    """The campaigns whose spend counts: Testing only in single-campaign mode, else Testing + Winners/Last Chance."""
+    if SINGLE_CAMPAIGN:
+        return [TESTING_CAMPAIGN_ID]
     return [c for c in (TESTING_CAMPAIGN_ID, WINNERS_CAMPAIGN_ID, LC_CAMPAIGN_ID) if c]
 
 
@@ -90,13 +118,16 @@ WAS_TAGS = ('was_w_campaign', 'was_lc_campaign')   # history only - never read b
 # ---- store-credit orders are NOT sales (owner 2026-11-16 00:25) -----------------------------------------------------
 # The support desk issues credit as discount codes "CREDIT-XXXXXXXXXX" titled "Store credit #<order>". An order is
 # ignored by EVERY rule when either:
-#   (a) it used a store-credit code/title AND the discounts covered >= CREDIT_MAIN_SHARE of its list price
+#   (a) it used a store-credit code/title (or carries an order tag in CREDIT_ORDER_TAGS) AND the discounts covered >= CREDIT_MAIN_SHARE of its list price
 #       ("paid wholly or mainly with store credit"), or
 #   (b) its product revenue after all discounts is < MIN_REVENUE_SHARE of its list price (any name - catches credits
 #       given another way, e.g. a manual discount).
 # list price = sum of the lines' original prices x quantity; product revenue = order subtotal after discounts.
 CREDIT_CODE_PREFIX = 'CREDIT-'
 CREDIT_TITLE_PREFIX = 'store credit'
+# Order tags that mark a store-credit order (same 'mainly paid with credit' test as a code). Everly's Whop checkout tags
+# credit-paid orders 'store_credit' (NS_CREDIT_ORDER_TAGS=store_credit). Default empty = LolaLooks unchanged.
+CREDIT_ORDER_TAGS = {t.strip().lower() for t in _env('CREDIT_ORDER_TAGS', '').split(',') if t.strip()}
 CREDIT_MAIN_SHARE = float(_env('CREDIT_MAIN_SHARE', '0.5'))
 MIN_REVENUE_SHARE = float(_env('MIN_REVENUE_SHARE', '0.2'))
 

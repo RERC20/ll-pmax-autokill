@@ -35,6 +35,12 @@ def summary(report):
              f"Ads {report.get('account')}: spend USD {sp.get('usd_total', 0):.2f} (1 USD = {C.STORE_CURRENCY} {sp.get('fx_latest', 0):.4f}) | "
              f"{report.get('google_ops_this_run', 0)} API ops",
              f"Roles: {report.get('roles')}"]
+    if report.get('single_campaign'):
+        mm = report.get('label_mismatches') or {}
+        lines.append(f"One campaign (Testing only), LC mode {report.get('lc_mode')} | Testing serves {report.get('testing_serves')} | "
+                     f"tag without sale: {len(mm.get('tag_without_sale', []))}")
+    for w in report.get('warnings') or []:
+        lines.append('!! ' + w)
     total = 0
     for rule, r in (report.get('rules') or {}).items():
         total += r['count']
