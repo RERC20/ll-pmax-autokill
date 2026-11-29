@@ -548,9 +548,10 @@ class CfgV3:
 
 
 def ruleset(env=None):
-    """SURF_RULESET: 'v3' selects rules v3; anything else (default) keeps v2."""
+    """SURF_RULESET: 'v3' selects rules v3, 'v4' rules v4 (surf/rules4.py); anything else (default) keeps v2."""
     env = os.environ if env is None else env
-    return "v3" if (env.get("SURF_RULESET") or "v2").strip().lower() == "v3" else "v2"
+    v = (env.get("SURF_RULESET") or "v2").strip().lower()
+    return v if v in ("v3", "v4") else "v2"
 
 
 def v3_window(mark, cfg=None):

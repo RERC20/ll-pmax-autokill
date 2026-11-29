@@ -23,6 +23,10 @@
 # SURF_DATA_DIR (state + JSON-lines log; default /data when it exists). Secrets are never printed.
 # SURF_RULESET=v3 selects rules v3 (rules.decide_v3: 3-hour window ending 60 min before the :00/:30 mark, smoothed
 # ROAS; state under "v3" in the same state file, own virtual budget); anything else keeps rules v2 below.
+# SURF_RULESET=v4 selects rules v4 (surf/rules4.py: hourly day-blended store TRUE sales / ALL account spend in GBP,
+# raise x1.5 / hold / undo-stack / cut 50% / end-of-day keep or reset; SURF4_* overrides). v4 plans every run itself
+# from the clock (run_v4): the :50 run judges the day through the hour that ended 50 min earlier, the :05 / :20 runs
+# only catch up if it failed, the 00:50 run (retries to 06:50) makes the end-of-day decision. State under "v4".
 import argparse
 import datetime as dt
 import html
@@ -34,11 +38,13 @@ from pathlib import Path
 
 import requests
 
-from . import gads, sales
+from . import data4, gads, sales
 from .rules import (HALF, HOUR, NY, UK, UTC, Cfg, CfgV3, Snap, SnapV3, budget_floor, decide, decide_reset, decide_v3,
                     floor_v3, hour_of, last_mark, manual_changes, new_day_state, new_state_v3, ny_run_hours,
                     parse_schedule, remaining_ny_run_hours, reset_v3, ruleset, runs_at, spend_prorated, v3_window,
                     window_figures, window_sales_orders)
+from .rules4 import (Cfg4, Snap4, ad_day_start, classify, count_from, decide_check, decide_eod, figures,
+                     new_day_state as new_day_state4, ny_floor_value, plan, refunds_between, uk_midnight)
 from .shop import Shop
 
 TITLE = "Surf scaler | PMax Testing UK"
@@ -127,7 +133,7 @@ def _write(state, old, new, dec):
     now = gads.campaign()
     if now["amount_micros"] != int(round(old * 1e6)):
         dec["would"] = {"action": dec["action"], "new": new}; dec["action"] = "refused"; dec["new"] = now["amount_micros"] / 1e6
-        dec["reasons"].append(f"REFUSED: budget moved to ${now['amount_micros'] / 1e6:,.2f} between read and write")
+        dec.setdefault("reasons", []).append(f"REFUSED: budget moved to ${now['amount_micros'] / 1e6:,.2f} between read and write")
         return False
     at = gads.set_budget(int(round(new * 1e6)))
     state.setdefault("writes", []).append({"at": at.isoformat(), "old_micros": int(round(old * 1e6)),
@@ -135,7 +141,7 @@ def _write(state, old, new, dec):
     after = gads.campaign()["amount_micros"]
     dec["verified"] = after == int(round(new * 1e6))
     if not dec["verified"]:
-        dec["reasons"].append(f"VERIFY FAILED: budget reads ${after / 1e6:,.2f} after writing ${new:,.2f}")
+        dec.setdefault("reasons", []).append(f"VERIFY FAILED: budget reads ${after / 1e6:,.2f} after writing ${new:,.2f}")
     return True
 
 
@@ -461,6 +467,212 @@ def reset_run_v3(now_utc, cfg, live, store):
     return rec
 
 
+# ==================================================================================================== rules v4
+COLS4 = [("time", 9, "<"), ("spend£", 7, ">"), ("sales£", 7, ">"), ("blend", 5, ">"), ("new", 3, ">"),
+         ("action", 9, "<"), ("old→new", 11, ">")]
+LABEL4 = {"raise": "RAISE", "undo": "UNDO", "cut": "CUT 50%", "hold": "HOLD", "hold_gate": "HOLD gate",
+          "hold_wait": "HOLD wait", "hold_floor": "HOLD min", "hold_error": "NO DATA", "paused": "PAUSED", "eod_keep": "EOD keep",
+          "eod_reset": "EOD reset", "write_failed": "WRITE ERR", "refused": "REFUSED"}
+CHANGE4 = ("raise", "undo", "cut", "eod_reset")
+
+
+def table_row4(d):
+    n = lambda x, f="{:.2f}": "-" if x is None else f.format(x)          # noqa: E731
+    o, nw = d["budget_before"], d["budget_after"]
+    bud = f"{o:,.0f}→{nw:,.0f}" if abs(nw - o) >= 0.5 else f"{o:,.0f}"
+    t = d["cutoff"].astimezone(UK)
+    when = f"EOD {d['day'][8:10]}" if d["kind"] == "eod" else f"≤{t:%H:%M}"
+    return {"time": when, "spend£": n(d.get("spend_gbp")), "sales£": n(d.get("sales_gbp")), "blend": n(d.get("blended")),
+            "new": "-" if d["kind"] == "eod" else n(d.get("new_orders"), "{}"),
+            "action": LABEL4.get(d["action"], d["action"].upper()), "old→new": bud}
+
+
+def render_table4(rows):
+    def line(vals):
+        return " ".join(f"{str(vals[c])[:w]:{al}{w}}" for c, w, al in COLS4)
+    return "\n".join([line({c: c for c, _, _ in COLS4})] + [line(r) for r in rows])
+
+
+def message4(live, now_uk, dec, rows, foot):
+    out = [f"<b>{html.escape(TITLE)} | v4 | {'LIVE' if live else 'DRY RUN'} | {now_uk:%a %d %b %H:%M} UK</b>",
+           "<pre>" + html.escape(render_table4(rows)) + "</pre>"]
+    a = dec["action"]
+    if a in CHANGE4 and abs(dec["budget_after"] - dec["budget_before"]) >= 0.5:
+        out.append(("Budget" if live else "Would set budget") +
+                   f": ${dec['budget_before']:,.0f} → ${dec['budget_after']:,.0f} ({a})")
+    out.append("Reason: " + html.escape(dec.get("reason", "")))
+    out += ["• " + html.escape(r) for r in dec.get("reasons", [])]
+    out += [html.escape(x) for x in foot if x]
+    if live and dec.get("verified") is not None:
+        out.append("Verified: " + ("yes" if dec["verified"] else "NO - check the account"))
+    return "\n".join(out)
+
+
+def new_state4():
+    return {"virtual_budget": None, "days": {}, "eod": {}, "rows": []}
+
+
+def _v4_figures(cfg, day, c, count_from_t, sched, now_utc, check_last_hour=True):
+    """Read everything one v4 decision needs. API errors become `problems` (-> no change), never exceptions."""
+    problems, info = [], {}
+    a = uk_midnight(day)
+    kept, excl, hours, rate = [], {}, {}, None
+    shop = Shop("NEWLOLA")
+    try:
+        nodes = data4.store_orders(shop.gql, a, c)
+        kept, excl = classify(nodes)
+    except Exception as e:                    # noqa: BLE001
+        problems.append(f"Shopify orders: {type(e).__name__}: {str(e)[:120]}")
+    try:
+        hours = data4.account_hours(a.astimezone(NY).date().isoformat(),
+                                    (c - dt.timedelta(minutes=1)).astimezone(NY).date().isoformat())
+    except Exception as e:                    # noqa: BLE001
+        problems.append(f"Google Ads spend: {type(e).__name__}: {str(e)[:120]}")
+    try:
+        rate, rate_day, rate_src = data4.usd_gbp(day)
+        info["usd_gbp"] = {"rate": rate, "rate_day": rate_day, "source": rate_src}
+        if rate is None:
+            problems.append("USD->GBP rate not available")
+    except Exception as e:                    # noqa: BLE001
+        problems.append(f"USD->GBP rate: {type(e).__name__}")
+    try:
+        info["refunds_gbp"], info["refunds_n"] = refunds_between(data4.refund_orders(shop.gql, a), a, c)
+    except Exception as e:                    # noqa: BLE001  (informational only: never blocks a decision)
+        info["refunds_gbp"], info["refunds_n"] = None, None
+        info["refunds_error"] = f"{type(e).__name__}"
+    fig = figures(kept, hours, rate or 0.0, day, c, count_from_t or a)
+    if check_last_hour and not problems and c - HOUR >= a and runs_at(c - HOUR, sched) and fig["judged_hour_spend_usd"] <= 0:
+        problems.append(f"no Ads spend reported for the ad hour {(c - HOUR).astimezone(UK):%H:%M}-"
+                        f"{c.astimezone(UK):%H:%M} UK - data incomplete")
+    fig["excluded"] = excl
+    fig.update(info)
+    return fig, problems
+
+
+def run_v4(now_utc, cfg, live, store):
+    uk_now = now_utc.astimezone(UK)
+    camp, cproblems, sched = _ctx(now_utc)
+    kind, day, c = plan(now_utc, cfg, sched)
+    st = store.load()
+    v = st.get("v4") or new_state4()
+    for k, val in new_state4().items():
+        v.setdefault(k, val)
+    live_budget = camp["amount_micros"] / 1e6
+    budget = live_budget if live else (v.get("virtual_budget") or live_budget)
+    base_rec = {"mode": kind, "ruleset": "v4", "live": live, "at": now_utc.isoformat(), "uk_now": uk_now.isoformat(),
+                "uk_date": day.isoformat(), "cutoff": c.isoformat(), "live_budget": live_budget, "budget": budget,
+                "campaign_status": camp["status"], "problems_campaign": cproblems}
+    key = day.isoformat()
+    ds = v["days"].get(key) or new_day_state4()
+    if kind == "eod_late" and key not in v["eod"]:
+        v["eod"][key] = {"action": "missed", "at": now_utc.isoformat(), "budget_before": budget, "budget_after": budget}
+        st["v4"] = v; store.save(st)
+        base_rec["note"] = (f"END OF DAY {key} NOT DECIDED before the first ad hour (all runs 00:50-06:50 failed?) - "
+                            f"no change, budget stays ${budget:,.0f}")
+        base_rec["notified"] = telegram(f"{TITLE} | v4 | {'LIVE' if live else 'DRY RUN'} | {uk_now:%a %d %b %H:%M} UK\n"
+                                        + base_rec["note"], html_mode=False)
+        log_line(base_rec)
+        return base_rec
+    if kind in ("idle", "eod_late") or (kind == "check" and c.isoformat() in ds.get("evals", [])) or \
+            (kind == "eod" and key in v["eod"]):
+        base_rec["note"] = ("no check for this cutoff" if kind == "idle" else
+                            "already decided for this cutoff / day - nothing to do (no double action)")
+        log_line(base_rec)
+        return base_rec
+
+    status = camp["status"] if not cproblems else "MISCONFIGURED (" + "; ".join(cproblems) + ")"
+    manual, floor, extra = [], None, {}
+    try:
+        manual = manual_changes(gads.budget_events(now_utc), st.get("writes"), now_utc)
+    except Exception as e:                    # noqa: BLE001
+        manual = None; extra["manual_error"] = type(e).__name__
+    if kind == "check":
+        ad_start = ad_day_start(day, sched)
+        cf = count_from(ds, ad_start)
+        fig, problems = _v4_figures(cfg, day, c, cf, sched, now_utc)
+        try:
+            ny_today = now_utc.astimezone(NY).date()
+            ny_spend = gads.ny_day_spend(ny_today.isoformat())
+            nyc, rem = len(ny_run_hours(ny_today, sched)), remaining_ny_run_hours(now_utc, sched)
+            floor = ny_floor_value(cfg, ny_spend, nyc, rem)
+            extra.update({"ny_date": ny_today.isoformat(), "testing_ny_spend_usd": ny_spend, "ny_run_hours": nyc,
+                          "remaining_ny_run_hours": rem})
+        except Exception as e:                # noqa: BLE001
+            problems.append(f"NY-day Testing spend (floor): {type(e).__name__}")
+    else:
+        # end of day: the last hour ended >= 50 min ago (settled); a quiet 23:00 hour is not treated as missing data
+        fig, problems = _v4_figures(cfg, day, uk_midnight(day + dt.timedelta(days=1)), None, sched, now_utc,
+                                    check_last_hour=False)
+    if manual is None:
+        problems.append("budget change history not readable (manual-override check)")
+        manual = []
+    snap = Snap4(cutoff=fig["cutoff"], budget=budget, spend_gbp=fig["spend_gbp"], sales_gbp=fig["sales_gbp"],
+                 new_orders=fig["new_orders"], blended=fig["_blended_raw"], is_check=True, floor=floor,
+                 problems=tuple(problems), live=live, manual_recent=tuple(manual), campaign_status=status)
+    if kind == "check":
+        dec, ds2 = decide_check(cfg, snap, ds)
+    else:
+        dec, ds2 = decide_eod(cfg, day, snap, False), None
+    if not live and manual:
+        dec["reasons"].append("manual budget change seen (" + "; ".join(manual) + ") - ignored in dry run")
+
+    judged = dec["action"] not in ("hold_error", "paused")
+    change = dec["action"] in CHANGE4 and abs(dec["budget_after"] - budget) >= 0.5
+
+    def commit(day_state, eod_rec):
+        if kind == "check":
+            v["days"][key] = day_state
+        elif eod_rec is not None:
+            v["eod"][key] = eod_rec
+    eod_rec = ({"action": dec["action"], "blended": dec["blended"], "budget_before": budget,
+                "budget_after": dec["budget_after"], "at": now_utc.isoformat()} if kind == "eod" and judged else None)
+    if change and live:
+        # mark the cutoff / day as decided BEFORE writing: a crash after the write can never cause a second write
+        commit(ds2, eod_rec); st["v4"] = v; store.save(st)
+        try:
+            ok = _write(st, budget, dec["budget_after"], dec)
+        except Exception as e:                # noqa: BLE001
+            ok = False
+            dec["reasons"].append(f"WRITE FAILED: {type(e).__name__}: {str(e)[:150]} - budget unchanged")
+            dec["would"] = {"action": dec["action"], "new": dec["budget_after"]}; dec["action"] = "write_failed"
+        if not ok:                            # nothing changed: keep "judged" but undo the stack / wait effects
+            dec["budget_after"] = budget
+            if kind == "check":
+                keep = dict(ds, evals=ds2["evals"]); commit(keep, None)
+            else:                             # a reset is absolute (not x / ÷): safe to retry at the next run
+                v["eod"].pop(key, None)
+    else:
+        if judged:
+            commit(ds2, eod_rec)
+        if change and not live:
+            v["virtual_budget"] = dec["budget_after"]
+    if kind == "eod" and judged:                 # the new UK day starts with an empty undo stack
+        v["days"].pop((day + dt.timedelta(days=1)).isoformat(), None)
+    v["rows"] = (v.get("rows") or [])[-40:] + [table_row4(dec)]
+    v["days"] = {k: v["days"][k] for k in sorted(v["days"])[-10:]}
+    v["eod"] = {k: v["eod"][k] for k in sorted(v["eod"])[-15:]}
+    st["v4"] = v
+    store.save(st)
+
+    rate = (fig.get("usd_gbp") or {}).get("rate")
+    foot = [f"Window {fig['window_start'].astimezone(UK):%d %b %H:%M}-{fig['cutoff'].astimezone(UK):%H:%M} UK "
+            f"(through the last settled hour) | all-campaign spend ${fig['spend_usd']:,.2f} x {rate} USD→GBP "
+            f"= £{fig['spend_gbp']:,.2f} | true sales £{fig['sales_gbp']:,.2f} ({fig['orders_day']} orders) | "
+            f"refunds today (not subtracted) " + ("n/a" if fig.get("refunds_gbp") is None else
+                                                  f"£{fig['refunds_gbp']:,.2f} ({fig['refunds_n']})"),
+            f"Excluded orders: {fig.get('excluded') or 'none'}"]
+    if kind == "check":
+        foot.append(f"New orders since {fig['count_from'].astimezone(UK):%H:%M}: {fig['new_orders']} | stack "
+                    f"{dec.get('stack', ds.get('stack'))} | wait {dec.get('wait', ds.get('wait'))} | gate £{cfg.gate_spend_gbp:g} | "
+                    + (f"NY floor ${floor:,.2f}" if floor is not None else "NY floor n/a"))
+    rec = dict(base_rec, figures={k: val for k, val in fig.items() if not k.startswith("_")}, decision=dec,
+               manual_recent=manual, floor=floor, problems=problems, **extra,
+               day_state=v["days"].get(key) if kind == "check" else v["eod"].get(key))
+    rec["notified"] = telegram(message4(live, uk_now, dec, v["rows"][-8:], foot))
+    log_line(rec)
+    return rec
+
+
 def auto_mode(now_utc):
     uk = now_utc.astimezone(UK)
     if 5 <= uk.minute < 20:
@@ -478,6 +690,17 @@ def main(argv=None):
     if mode == "auto":
         mode = auto_mode(now)
     live = live_mode()
+    if ruleset() == "v4":                     # v4 plans every run by the clock itself (cutoff, check / end of day)
+        try:
+            run_v4(now, Cfg4.from_env(), live, Store())
+            return 0
+        except Exception as e:                # noqa: BLE001
+            traceback.print_exc()
+            msg = (f"{TITLE} | v4 | {'LIVE' if live else 'DRY RUN'} | {uk:%a %d %b %H:%M} UK\nFAILED: "
+                   f"{type(e).__name__}: {str(e)[:300]}\nNothing was written.")
+            log_line({"mode": "v4", "ruleset": "v4", "at": now.isoformat(), "live": live,
+                      "error": f"{type(e).__name__}: {str(e)[:300]}", "notified": telegram(msg, html_mode=False)})
+            return 1
     if mode == "idle":
         log_line({"mode": "idle", "at": now.isoformat(), "uk_now": uk.isoformat(), "live": live,
                   "note": "the :05 run only resets at UK 00:05"})
