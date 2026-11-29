@@ -41,9 +41,10 @@ def schedule_rows(a=None):
                     "AND campaign_criterion.status != REMOVED")
 
 
-def budget_events(now_utc, a=None):
+def budget_events(now_utc, a=None, hours=3):
+    """Testing budget change_events from now - `hours` (default 3, as v2/v3) to now + 1 h."""
     a = a or ads()
-    lo = (now_utc - dt.timedelta(hours=3)).astimezone(NY).strftime("%Y-%m-%d %H:%M:%S")
+    lo = (now_utc - dt.timedelta(hours=hours)).astimezone(NY).strftime("%Y-%m-%d %H:%M:%S")
     hi = (now_utc + dt.timedelta(hours=1)).astimezone(NY).strftime("%Y-%m-%d %H:%M:%S")
     rows = a.search("SELECT change_event.change_date_time, change_event.client_type, change_event.change_resource_name, "
                     "change_event.changed_fields, change_event.old_resource, change_event.new_resource "

@@ -78,9 +78,38 @@ class Data:
         return h + HOUR <= self.pulled
 
 
-def simulate(data, days, sched, path, model, cfg=None, flat=False):
-    """-> (decision rows, per-day rows, hourly rows). model: 'A' | 'B' | 'actual' (observed, no decisions)."""
+MARGINALS = {"B": MARGINAL_B, "C": MARGINAL_C}
+
+
+def sat_curve(x):
+    """Verifier 1's pessimistic fit of the 26 Nov surf: Testing spend keeps rising with the budget (x, USD), ~x^0.88
+    up to $1,123, then sub-linearly x^0.35 - no hourly cap."""
+    return x ** 0.88 if x <= 1123 else 1123 ** 0.88 * (x / 1123) ** 0.35
+
+
+def marginal_of(model):
+    """'B' = 1.9, 'C' = 1.3, or a number given as text ('1.6'); 'A' / 'actual' -> None (hour's own ROAS)."""
+    if model in ("A", "actual"):
+        return None
+    return MARGINALS.get(model) or float(model)
+
+
+def extra_orders(extra_sales, aov, order_mode="hour_floor"):
+    """Simulated orders from an hour's extra (or removed) sales. 'hour_floor': whole orders only, rounded toward 0;
+    'window_floor' (v1): the fraction, floored later over the whole window."""
+    x = extra_sales / aov
+    return float(int(x)) if order_mode == "hour_floor" else x
+
+
+def simulate(data, days, sched, path, model, cfg=None, flat=False, spend_curve="cap", order_mode="hour_floor",
+             legacy_timing=False):
+    """-> (decision rows, per-day rows, hourly rows). model: 'A' | 'B' | 'C' | '1.6' (marginal) | 'actual'.
+    spend_curve: 'cap' (x^0.75, at most GBP 150/h) or 'saturating' (sat_curve, no cap).
+    order_mode: 'hour_floor' = extra orders are whole orders per hour (int(extra sales / AOV)); 'window_floor' =
+    the v1 method (fractions summed over the window, then floored).
+    legacy_timing: reproduce the first build's bug (a change was lost when the next check changed the budget again)."""
     cfg = cfg or Cfg4()
+    marg = marginal_of(model)
     sim_b = cfg.base
     log, per_day, hourly = [], [], []
     for day in days:
@@ -89,7 +118,7 @@ def simulate(data, days, sched, path, model, cfg=None, flat=False):
         ds = new_day_state()
         start_budget = sim_b
         cuts = set(check_cutoffs(day, sched))
-        pending = None                       # (apply_from_hour, budget)
+        pending = []                         # [(apply_from_hour, budget)] in decision order
         cum = {"spend": 0.0, "sales": 0.0, "extra_orders": 0.0}
         hrs = []                             # per hour: (h, all_usd, t_usd, sales_gbp, orders_obs, extra_orders_float)
         partial = False
@@ -97,20 +126,24 @@ def simulate(data, days, sched, path, model, cfg=None, flat=False):
             if not data.complete(h):
                 partial = True
                 break
-            if pending and h >= pending[0]:
-                sim_b = pending[1]; pending = None
+            while pending and h >= pending[0][0]:
+                sim_b = pending.pop(0)[1]
             obs_all, obs_t = data.all_usd.get(h, 0.0), data.t_usd.get(h, 0.0)
             obs_sales, obs_n = data.sales_h.get(h, 0.0), data.n_h.get(h, 0)
             act_b = budget_at(path, h)
             b_used = act_b if model == "actual" else (cfg.base if flat else sim_b)
             ratio = b_used / act_b if act_b > 0 else 1.0
-            t_new = obs_t * ratio ** SPEND_EXP
-            t_new = min(t_new, max(obs_t, HOUR_CAP_GBP / rate))
+            if spend_curve == "saturating":
+                t_new = obs_t * sat_curve(b_used) / sat_curve(act_b) if obs_t > 0 else 0.0
+            else:
+                t_new = obs_t * ratio ** SPEND_EXP
+                t_new = min(t_new, max(obs_t, HOUR_CAP_GBP / rate))
             extra_t = t_new - obs_t
             hr_roas = obs_sales / (obs_all * rate) if obs_all > 0 else 0.0
-            r = hr_roas if model in ("A", "actual") else MARGINAL_C if model == "C" else MARGINAL_B
+            r = hr_roas if marg is None else marg
             extra_sales = max(extra_t * rate * r, -obs_sales)        # removed spend never makes sales negative
-            hrs.append((h, obs_all + extra_t, t_new, obs_sales + extra_sales, obs_n, extra_sales / data.aov))
+            x_ord = extra_orders(extra_sales, data.aov, order_mode)
+            hrs.append((h, obs_all + extra_t, t_new, obs_sales + extra_sales, obs_n, x_ord))
             hourly.append({"model": f"flat_{model}" if flat else model, "uk_day": day.isoformat(),
                            "uk_hour": h.astimezone(UK).strftime("%H:%M"), "budget_usd": round(b_used, 2),
                            "actual_budget_usd": act_b, "spend_all_gbp": round((obs_all + extra_t) * rate, 2),
@@ -126,14 +159,17 @@ def simulate(data, days, sched, path, model, cfg=None, flat=False):
             ny_start = dt.datetime(ny_d.year, ny_d.month, ny_d.day, tzinfo=NY).astimezone(UTC)
             ny_spend = sum(x[2] for x in hrs if ny_start <= x[0] < c)
             floor = ny_floor_value(cfg, ny_spend, len(ny_run_hours(ny_d, sched)), remaining_ny_run_hours(at, sched))
-            s = Snap4(cutoff=c, budget=sim_b if not pending else pending[1], spend_gbp=fig["spend_gbp"],
+            s = Snap4(cutoff=c, budget=pending[-1][1] if pending else sim_b, spend_gbp=fig["spend_gbp"],
                       sales_gbp=fig["sales_gbp"], new_orders=fig["new_orders"], blended=fig["blended"], floor=floor)
             dec, ds = decide_check(cfg, s, ds)
             log.append(_row(model, day, c, at, dec, fig))
             if abs(dec["budget_after"] - s.budget) >= 0.5:
-                pending = (c + HOUR, dec["budget_after"])
+                if legacy_timing:
+                    pending = [(c + HOUR, dec["budget_after"])]
+                else:
+                    pending.append((c + HOUR, dec["budget_after"]))
         if pending:
-            sim_b = pending[1]
+            sim_b = pending[-1][1]
         spend = sum(x[1] for x in hrs) * rate
         sales = sum(x[3] for x in hrs)
         end_b = (cfg.base if flat else sim_b) if model != "actual" else budget_at(path, hours[-1])
@@ -142,7 +178,7 @@ def simulate(data, days, sched, path, model, cfg=None, flat=False):
             fig = _fig(hrs, day, uk_midnight(day + dt.timedelta(days=1)), rate, uk_midnight(day))
             s = Snap4(cutoff=uk_midnight(day + dt.timedelta(days=1)), budget=sim_b, spend_gbp=fig["spend_gbp"],
                       sales_gbp=fig["sales_gbp"], new_orders=0, blended=fig["blended"])
-            dec = decide_eod(cfg, day, s, False)
+            dec = decide_eod(cfg, day, s, False, start_budget=start_budget)
             at = uk_midnight(day + dt.timedelta(days=1)) + dt.timedelta(minutes=50)
             log.append(_row(model, day, s.cutoff, at, dec, fig))
             sim_b = nxt = dec["budget_after"]
@@ -198,6 +234,16 @@ def totals(per_day, complete_only=True):
             "cash_profit": round(cash_profit(sl, sp), 2), "days_blended_ge_2": sum(1 for r in rows if (r["blended"] or 0) >= 2.0)}
 
 
+SCENARIOS = [("no cap", {}), ("max $1,200", {"max_budget": 1200}), ("max $2,400", {"max_budget": 2400}),
+             ("carry <= 2x", {"max_carry_mult": 2}), ("max $1,200 + carry <= 2x", {"max_budget": 1200, "max_carry_mult": 2}),
+             ("max $2,400 + carry <= 2x", {"max_budget": 2400, "max_carry_mult": 2})]
+SCEN_MARGINALS = ("1.3", "1.6", "1.9")
+
+
+def max_budget_of(log, per_day):
+    return max([float(d["budget_after"]) for d in log] + [float(r["start_budget"]) for r in per_day] or [0.0])
+
+
 def run(dataset, sched_rows, events, out_dir, d_from, d_to):
     data = Data(dataset)
     sched = parse_schedule(sched_rows)
@@ -215,11 +261,41 @@ def run(dataset, sched_rows, events, out_dir, d_from, d_to):
         write_csv(os.path.join(out_dir, f"hourly_{name}.csv"), hourly)
         if log:
             write_csv(os.path.join(out_dir, f"decisions_{name}.csv"), log)
+    # method checks: the first build's timing (to show the audit fixes alone change nothing), the v1 order counting
+    # (to compare with verifier 1), and the pessimistic saturating spend curve
+    checks = []
+    for label, kw in (("first build (timing bug, fractional orders)", {"legacy_timing": True, "order_mode": "window_floor"}),
+                      ("timing fixed, fractional orders (= verifier 1)", {"order_mode": "window_floor"}),
+                      ("timing fixed, whole orders per hour (NEW DEFAULT)", {}),
+                      ("saturating spend curve, no GBP150/h cap", {"spend_curve": "saturating"})):
+        for m in ("A", "B", "C"):
+            log, per_day, _ = simulate(data, days, sched, path, m, **kw)
+            t = totals(per_day)
+            checks.append(dict(method=label, model={"C": "1.3"}.get(m, m), **t, max_budget=max_budget_of(log, per_day)))
+            if kw.get("spend_curve") == "saturating":
+                write_csv(os.path.join(out_dir, f"per_day_saturating_{m}.csv"), per_day)
+                write_csv(os.path.join(out_dir, f"decisions_saturating_{m}.csv"), log)
+    write_csv(os.path.join(out_dir, "method_checks.csv"), checks)
+    # cap / carry scenarios (SURF4_MAX_BUDGET / SURF4_MAX_CARRY_MULT) under marginals 1.3 / 1.6 / 1.9
+    scen = []
+    for m in SCEN_MARGINALS:
+        flat_t = totals(simulate(data, days, sched, path, m, flat=True)[1])
+        scen.append(dict(scenario="flat $300", marginal=m, **flat_t, vs_flat_profit=0.0, vs_flat_cash=0.0, max_budget=300.0))
+        for label, kw in SCENARIOS:
+            log, per_day, _ = simulate(data, days, sched, path, m, cfg=Cfg4(**kw))
+            t = totals(per_day)
+            scen.append(dict(scenario=label, marginal=m, **t, vs_flat_profit=round(t["profit_cogs"] - flat_t["profit_cogs"], 2),
+                             vs_flat_cash=round(t["cash_profit"] - flat_t["cash_profit"], 2),
+                             max_budget=max_budget_of(log, per_day)))
+    write_csv(os.path.join(out_dir, "cap_scenarios.csv"), scen)
     summary = {k: v["totals"] for k, v in res.items()}
     summary["aov_gbp"] = round(data.aov, 2)
     summary["excluded_orders"] = data.excluded
+    summary["method_checks"] = checks
+    summary["cap_scenarios"] = scen
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
+    res["method_checks"], res["cap_scenarios"] = checks, scen
     return res
 
 
@@ -235,7 +311,13 @@ def main(argv=None):
             loaded.append(json.load(f))
     res = run(*loaded, a.out, lo, hi)
     for k, v in res.items():
-        print(k, v["totals"])
+        if isinstance(v, dict):
+            print(k, v["totals"])
+    for r in res["method_checks"]:
+        print("CHECK", r["method"], r["model"], r["spend_gbp"], r["sales_gbp"], r["blended"], r["profit_cogs"], r["cash_profit"])
+    for r in res["cap_scenarios"]:
+        print("SCEN", r["scenario"], r["marginal"], r["spend_gbp"], r["blended"], r["profit_cogs"], r["vs_flat_profit"],
+              r["max_budget"])
 
 
 if __name__ == "__main__":

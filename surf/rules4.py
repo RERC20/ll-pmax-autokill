@@ -39,7 +39,7 @@ import math
 import os
 from dataclasses import dataclass, field, fields
 
-from .rules import HOUR, NY, UK, UTC, _hours_of, budget_floor, hour_of, ny_hour_runs, round_dollar
+from .rules import HOUR, NY, UK, UTC, _hours_of, budget_floor, hour_of, ny_hour_runs, parse_ads_time, round_dollar
 
 ENV_PREFIX = "SURF4_"
 
@@ -58,6 +58,11 @@ class Cfg4:
     settle_min: int = 35           # SURF4_SETTLE_MIN: cutoff C = hour_of(now - this)
     ny_floor: int = 1              # SURF4_NY_FLOOR: 1 = undo / cut never below the NY-day floor
     buffer: float = 0.10           # SURF4_BUFFER: NY-day floor buffer
+    max_budget: float = 0.0        # SURF4_MAX_BUDGET: highest budget a raise may set (USD); 0 = no cap (owner rule)
+    max_carry_mult: float = 0.0    # SURF4_MAX_CARRY_MULT: an end-of-day "keep" carries at most this x the day's
+                                   # start budget into tomorrow; 0 = off (owner rule: keep the whole end budget)
+    fx_min: float = 0.5            # SURF4_FX_MIN / SURF4_FX_MAX: a USD->GBP rate outside this range is bad data
+    fx_max: float = 1.0
 
     @classmethod
     def from_env(cls, env=None):
@@ -78,8 +83,18 @@ class Cfg4:
             raise ValueError("SURF4_CUT_MULT must be between 0 and 1")
         if self.undo_roas > self.raise_roas:
             raise ValueError("SURF4_UNDO_ROAS must be <= SURF4_RAISE_ROAS")
-        if self.base <= 0 or self.min_new_orders < 0 or self.gate_spend_gbp < 0 or self.wait_checks < 0:
-            raise ValueError("SURF4_BASE must be > 0; orders / gate / wait must be >= 0")
+        if self.base < 300:
+            raise ValueError("SURF4_BASE must be >= 300 (hard limit)")
+        if self.raise_mult > 2:
+            raise ValueError("SURF4_RAISE_MULT must be <= 2 (hard limit)")
+        if self.min_new_orders < 0 or self.gate_spend_gbp < 0 or self.wait_checks < 0:
+            raise ValueError("orders / gate / wait must be >= 0")
+        if self.max_budget < 0 or (0 < self.max_budget < self.base):
+            raise ValueError("SURF4_MAX_BUDGET must be 0 (no cap) or >= SURF4_BASE")
+        if self.max_carry_mult < 0 or (0 < self.max_carry_mult < 1):
+            raise ValueError("SURF4_MAX_CARRY_MULT must be 0 (off) or >= 1")
+        if not 0 < self.fx_min < self.fx_max:
+            raise ValueError("SURF4_FX_MIN must be > 0 and < SURF4_FX_MAX")
         if not 0 <= self.settle_min < 60:
             raise ValueError("SURF4_SETTLE_MIN must be 0-59")
         return self
@@ -236,12 +251,47 @@ def figures(kept, hours, usd_gbp, day, c, count_from):
 
 
 def new_day_state():
-    return {"stack": [], "last_raise_cutoff": None, "wait": 0, "evals": [], "raises": 0, "undos": 0, "cuts": 0}
+    return {"stack": [], "last_raise_cutoff": None, "wait": 0, "evals": [], "raises": 0, "undos": 0, "cuts": 0,
+            "manual_at": None, "start_budget": None}
 
 
 def count_from(day_state, ad_start):
-    lr = (day_state or {}).get("last_raise_cutoff")
-    return dt.datetime.fromisoformat(lr) if lr else ad_start
+    """New orders count from the latest of: the first ad hour, the last raise's cutoff, a manual budget change."""
+    ds = day_state or {}
+    c = [dt.datetime.fromisoformat(ds[k]) for k in ("last_raise_cutoff", "manual_at") if ds.get(k)]
+    c += [ad_start] if ad_start is not None else []
+    return max(c) if c else None
+
+
+def manual_events(events, own_writes, slack_s=300):
+    """Budget change_events that are NOT the scaler's own writes (same new amount within slack_s seconds) ->
+    [(utc_time, old_usd, new_usd, client)] oldest first (no e-mail addresses kept)."""
+    out = []
+    for r in events or []:
+        e = r.get("changeEvent", r)
+        t = parse_ads_time(e["changeDateTime"])
+        new = int(((e.get("newResource") or {}).get("campaignBudget") or {}).get("amountMicros", -1))
+        old = int(((e.get("oldResource") or {}).get("campaignBudget") or {}).get("amountMicros", -1))
+        mine = any(abs((dt.datetime.fromisoformat(w["at"]) - t).total_seconds()) <= slack_s and int(w["new_micros"]) == new
+                   for w in own_writes or [])
+        if not mine:
+            out.append((t, old / 1e6, new / 1e6, e.get("clientType", "?")))
+    return sorted(out)
+
+
+def apply_manual(day_state, day, mevents):
+    """B3: a manual budget change on UK date `day` that this day state has not seen yet clears the undo stack and
+    restarts the new-order count from that moment (the bot carries on from the owner's budget). -> (state, applied)"""
+    ds = dict(day_state)
+    todays = [m for m in mevents if m[0].astimezone(UK).date() == day]
+    if not todays:
+        return ds, None
+    last = todays[-1]
+    seen = ds.get("manual_at")
+    if seen and dt.datetime.fromisoformat(seen) >= last[0]:
+        return ds, None
+    ds["stack"], ds["manual_at"], ds["wait"] = [], last[0].isoformat(), 0
+    return ds, last
 
 
 def ny_floor_value(cfg, testing_ny_spend_usd, ny_run_hours, remaining):
@@ -349,10 +399,19 @@ def decide_check(cfg, s, state):
             act = "hold_wait"
             d["reason"] = f"{m}: >= {cfg.raise_roas:g} but this is the check right after an undo / cut -> wait, hold"
         else:
-            act, new = "raise", round_dollar(s.budget * cfg.raise_mult)
-            st["stack"].append(float(s.budget)); st["raises"] += 1
-            st["last_raise_cutoff"] = key
-            d["reason"] = f"{m}: >= {cfg.raise_roas:g} and >= {cfg.min_new_orders} new orders -> raise x{cfg.raise_mult:g}"
+            want = round_dollar(s.budget * cfg.raise_mult)
+            capped = cfg.max_budget > 0 and want > cfg.max_budget
+            new = max(s.budget, float(cfg.max_budget)) if capped else want
+            if abs(new - s.budget) < 0.5:
+                act, new = "hold_cap", s.budget
+                d["reason"] = (f"{m}: raise conditions met but the budget ${s.budget:,.0f} is already at the cap "
+                               f"SURF4_MAX_BUDGET ${cfg.max_budget:,.0f} -> hold")
+            else:
+                act = "raise"
+                st["stack"].append(float(s.budget)); st["raises"] += 1
+                st["last_raise_cutoff"] = key
+                d["reason"] = (f"{m}: >= {cfg.raise_roas:g} and >= {cfg.min_new_orders} new orders -> raise "
+                               f"x{cfg.raise_mult:g}" + (f", capped at SURF4_MAX_BUDGET ${new:,.0f}" if capped else ""))
     else:
         d["reason"] = f"{m}: between {cfg.undo_roas:g} and {cfg.raise_roas:g} -> hold"
     d["action"], d["budget_after"] = act, float(new)
@@ -360,8 +419,10 @@ def decide_check(cfg, s, state):
     return d, st
 
 
-def decide_eod(cfg, day, s, done):
-    """End of UK day `day` (s = full-day figures, cutoff = next UK midnight or later) -> decision."""
+def decide_eod(cfg, day, s, done, manual_today=(), start_budget=None):
+    """End of UK day `day` (s = full-day figures, cutoff = next UK midnight or later) -> decision.
+    manual_today (live only): manual budget changes of that UK day -> the owner's budget is kept (no reset).
+    start_budget: the day's start budget, for SURF4_MAX_CARRY_MULT."""
     d = _base_dec(s, "eod")
     d["day"] = day.isoformat()
     b = cmp_round(s.blended)
@@ -376,12 +437,24 @@ def decide_eod(cfg, day, s, done):
                "budget changed manually in the last 60 min (" + "; ".join(s.manual_recent) + ")")
         d["action"], d["reason"] = "paused", f"NO CHANGE - paused: {why}"
         return d
+    if s.live and manual_today:
+        t, o, n, _ = manual_today[-1]
+        d["action"] = "eod_keep_manual"
+        d["reason"] = (f"the owner changed the budget manually on {day} (last at {t.astimezone(UK):%H:%M} UK, "
+                       f"${o:,.0f}->${n:,.0f}) -> end-of-day reset SKIPPED, keeping ${s.budget:,.0f}")
+        return d
     if b is None:
         d["action"], d["reason"] = "hold_error", "NO CHANGE - no Ads spend recorded for the day, blended undefined"
         return d
     m = f"{day} full-day blended {b:.2f} (£{s.sales_gbp:,.2f} / £{s.spend_gbp:,.2f})"
     if b >= cfg.keep_roas:
         d["action"], d["reason"] = "eod_keep", f"{m} >= {cfg.keep_roas:g} -> keep ${s.budget:,.0f} for tomorrow"
+        if cfg.max_carry_mult > 0 and start_budget:
+            lim = max(cfg.base, round_dollar(cfg.max_carry_mult * start_budget))
+            if s.budget > lim + 0.5:
+                d["action"], d["budget_after"] = "eod_keep_capped", float(lim)
+                d["reason"] = (f"{m} >= {cfg.keep_roas:g} -> keep, but SURF4_MAX_CARRY_MULT {cfg.max_carry_mult:g} x the "
+                               f"day's start ${start_budget:,.0f} limits tomorrow to ${lim:,.0f}")
     else:
         d["action"], d["budget_after"] = "eod_reset", float(cfg.base)
         d["reason"] = f"{m} < {cfg.keep_roas:g} -> reset to ${cfg.base:,.0f}"

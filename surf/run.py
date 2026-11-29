@@ -43,8 +43,8 @@ from .rules import (HALF, HOUR, NY, UK, UTC, Cfg, CfgV3, Snap, SnapV3, budget_fl
                     floor_v3, hour_of, last_mark, manual_changes, new_day_state, new_state_v3, ny_run_hours,
                     parse_schedule, remaining_ny_run_hours, reset_v3, ruleset, runs_at, spend_prorated, v3_window,
                     window_figures, window_sales_orders)
-from .rules4 import (Cfg4, Snap4, ad_day_start, classify, count_from, decide_check, decide_eod, figures,
-                     new_day_state as new_day_state4, ny_floor_value, plan, refunds_between, uk_midnight)
+from .rules4 import (Cfg4, Snap4, ad_day_start, apply_manual, classify, count_from, decide_check, decide_eod, figures,
+                     manual_events, new_day_state as new_day_state4, ny_floor_value, plan, refunds_between, uk_midnight)
 from .shop import Shop
 
 TITLE = "Surf scaler | PMax Testing UK"
@@ -59,6 +59,16 @@ def data_dir():
     p = os.environ.get("SURF_DATA_DIR") or ("/data" if os.path.isdir("/data") else str(Path(__file__).parent / "_data"))
     Path(p).mkdir(parents=True, exist_ok=True)
     return Path(p)
+
+
+def on_volume(path):
+    """True when the state file's folder is on a mounted volume (Railway mounts it at /data): some ancestor other
+    than '/' is a mount point. A container's own filesystem is lost on every deploy."""
+    p = Path(path).resolve().parent
+    for q in [p] + list(p.parents):
+        if str(q) != "/" and os.path.ismount(q):
+            return True
+    return False
 
 
 class Store:
@@ -77,6 +87,16 @@ class Store:
             st = {"v": 2, "days": {}, "writes": st.get("writes", []), "virtual_budget": st.get("virtual_budget")}
         st.setdefault("days", {}); st.setdefault("writes", []); st.setdefault("snaps", {})
         return st
+
+    def status(self):
+        """'ok' | 'missing' | 'corrupt' (load() silently starts fresh in the last two cases)."""
+        if not self.path.exists():
+            return "missing"
+        try:
+            json.loads(self.path.read_text())
+            return "ok"
+        except Exception:                     # noqa: BLE001
+            return "corrupt"
 
     def save(self, st):
         days = sorted(st.get("days", {}))
@@ -128,14 +148,19 @@ def _ctx(now_utc):
     return camp, problems, sched
 
 
+_WROTE = None      # set the moment gads.set_budget returns: (old, new, at) - main() reports it if a later error happens
+
+
 def _write(state, old, new, dec):
     """Read back, write amount_micros, verify. Mutates dec."""
+    global _WROTE
     now = gads.campaign()
     if now["amount_micros"] != int(round(old * 1e6)):
         dec["would"] = {"action": dec["action"], "new": new}; dec["action"] = "refused"; dec["new"] = now["amount_micros"] / 1e6
         dec.setdefault("reasons", []).append(f"REFUSED: budget moved to ${now['amount_micros'] / 1e6:,.2f} between read and write")
         return False
     at = gads.set_budget(int(round(new * 1e6)))
+    _WROTE = (float(old), float(new), at.isoformat())
     state.setdefault("writes", []).append({"at": at.isoformat(), "old_micros": int(round(old * 1e6)),
                                             "new_micros": int(round(new * 1e6))})
     after = gads.campaign()["amount_micros"]
@@ -471,9 +496,10 @@ def reset_run_v3(now_utc, cfg, live, store):
 COLS4 = [("time", 9, "<"), ("spend£", 7, ">"), ("sales£", 7, ">"), ("blend", 5, ">"), ("new", 3, ">"),
          ("action", 9, "<"), ("old→new", 11, ">")]
 LABEL4 = {"raise": "RAISE", "undo": "UNDO", "cut": "CUT 50%", "hold": "HOLD", "hold_gate": "HOLD gate",
-          "hold_wait": "HOLD wait", "hold_floor": "HOLD min", "hold_error": "NO DATA", "paused": "PAUSED", "eod_keep": "EOD keep",
+          "hold_wait": "HOLD wait", "hold_floor": "HOLD min", "hold_cap": "HOLD cap", "eod_keep_capped": "EOD keep≤",
+          "eod_keep_manual": "EOD owner", "hold_error": "NO DATA", "paused": "PAUSED", "eod_keep": "EOD keep",
           "eod_reset": "EOD reset", "write_failed": "WRITE ERR", "refused": "REFUSED"}
-CHANGE4 = ("raise", "undo", "cut", "eod_reset")
+CHANGE4 = ("raise", "undo", "cut", "eod_reset", "eod_keep_capped")
 
 
 def table_row4(d):
@@ -533,6 +559,9 @@ def _v4_figures(cfg, day, c, count_from_t, sched, now_utc, check_last_hour=True)
         info["usd_gbp"] = {"rate": rate, "rate_day": rate_day, "source": rate_src}
         if rate is None:
             problems.append("USD->GBP rate not available")
+        elif not cfg.fx_min <= rate <= cfg.fx_max:
+            problems.append(f"USD->GBP rate {rate} outside {cfg.fx_min:g}-{cfg.fx_max:g} - bad data")
+            rate = None
     except Exception as e:                    # noqa: BLE001
         problems.append(f"USD->GBP rate: {type(e).__name__}")
     try:
@@ -541,51 +570,108 @@ def _v4_figures(cfg, day, c, count_from_t, sched, now_utc, check_last_hour=True)
         info["refunds_gbp"], info["refunds_n"] = None, None
         info["refunds_error"] = f"{type(e).__name__}"
     fig = figures(kept, hours, rate or 0.0, day, c, count_from_t or a)
-    if check_last_hour and not problems and c - HOUR >= a and runs_at(c - HOUR, sched) and fig["judged_hour_spend_usd"] <= 0:
-        problems.append(f"no Ads spend reported for the ad hour {(c - HOUR).astimezone(UK):%H:%M}-"
-                        f"{c.astimezone(UK):%H:%M} UK - data incomplete")
+    if check_last_hour and not problems and c - HOUR >= a and runs_at(c - HOUR, sched):
+        hr = f"{(c - HOUR).astimezone(UK):%H:%M}-{c.astimezone(UK):%H:%M} UK"
+        if fig["judged_hour_spend_usd"] <= 0:
+            problems.append(f"no Ads spend reported for the ad hour {hr} - data incomplete")
+        else:
+            try:                              # B8: Testing itself must show spend for the judged ad hour
+                h0 = c - HOUR
+                tseg, _ = gads.testing_spend(h0.astimezone(NY).date().isoformat(), h0.astimezone(NY).date().isoformat())
+                fig["judged_hour_testing_usd"] = round(float(tseg.get(h0, 0.0)), 2)
+                if fig["judged_hour_testing_usd"] <= 0:
+                    problems.append(f"no Testing spend reported for the ad hour {hr} - data incomplete or Testing "
+                                    "not serving")
+            except Exception as e:            # noqa: BLE001
+                problems.append(f"Testing hourly spend: {type(e).__name__}")
     fig["excluded"] = excl
     fig.update(info)
     return fig, problems
 
 
+def _alert_rec(base_rec, live, uk_now, note):
+    base_rec["note"] = note
+    base_rec["notified"] = telegram(f"{TITLE} | v4 | {'LIVE' if live else 'DRY RUN'} | {uk_now:%a %d %b %H:%M} UK\n"
+                                    + note, html_mode=False)
+    log_line(base_rec)
+    return base_rec
+
+
+def store_problems(store):
+    """B4: why the state file cannot be trusted (missing / corrupt / not on the mounted volume), else []."""
+    out = []
+    stt = store.status()
+    if stt == "corrupt":
+        out.append(f"state file {store.path} does not parse")
+    elif stt == "missing" and (os.environ.get("SURF4_NEW_STATE_OK") or "").strip() != "1":
+        out.append(f"state file {store.path} is missing (set SURF4_NEW_STATE_OK=1 for one run to start a new one)")
+    if not on_volume(store.path):
+        out.append(f"state folder {store.path.parent} is not on a mounted volume (state would be lost on redeploy)")
+    return out
+
+
 def run_v4(now_utc, cfg, live, store):
+    global _WROTE
     uk_now = now_utc.astimezone(UK)
     camp, cproblems, sched = _ctx(now_utc)
     kind, day, c = plan(now_utc, cfg, sched)
+    live_budget = camp["amount_micros"] / 1e6
+    base_rec = {"mode": kind, "ruleset": "v4", "live": live, "at": now_utc.isoformat(), "uk_now": uk_now.isoformat(),
+                "uk_date": day.isoformat(), "cutoff": c.isoformat(), "live_budget": live_budget,
+                "campaign_status": camp["status"], "problems_campaign": cproblems}
+    if kind == "idle":
+        base_rec["note"] = "no check for this cutoff"
+        log_line(base_rec)
+        return base_rec
+    sp = store_problems(store)
+    warnings = []
+    if sp and live:                           # B4: live never decides on state it cannot trust; nothing is saved
+        return _alert_rec(base_rec, live, uk_now, "NO CHANGE - HOLD: " + "; ".join(sp) + ". Fix the volume / state "
+                          "file before the scaler can act.")
+    if sp:
+        warnings += ["WARNING (dry run continues): " + x for x in sp]
     st = store.load()
     v = st.get("v4") or new_state4()
     for k, val in new_state4().items():
         v.setdefault(k, val)
-    live_budget = camp["amount_micros"] / 1e6
+    if live and v.get("last_mode") != "live":
+        # B5: first live run after dry runs - drop the dry-run day path (stack, evals, virtual budget, EOD marks), so
+        # nothing the dry run decided is ever undone or replayed on the live budget
+        v["days"], v["eod"], v["virtual_budget"] = {}, {}, None
+        warnings.append("first LIVE run after dry runs: dry-run day state cleared, the bot starts from the live budget")
+    v["last_mode"] = "live" if live else "dry"
     budget = live_budget if live else (v.get("virtual_budget") or live_budget)
-    base_rec = {"mode": kind, "ruleset": "v4", "live": live, "at": now_utc.isoformat(), "uk_now": uk_now.isoformat(),
-                "uk_date": day.isoformat(), "cutoff": c.isoformat(), "live_budget": live_budget, "budget": budget,
-                "campaign_status": camp["status"], "problems_campaign": cproblems}
+    base_rec["budget"] = budget
     key = day.isoformat()
+    new_ds = key not in v["days"]
     ds = v["days"].get(key) or new_day_state4()
     if kind == "eod_late" and key not in v["eod"]:
         v["eod"][key] = {"action": "missed", "at": now_utc.isoformat(), "budget_before": budget, "budget_after": budget}
         st["v4"] = v; store.save(st)
-        base_rec["note"] = (f"END OF DAY {key} NOT DECIDED before the first ad hour (all runs 00:50-06:50 failed?) - "
-                            f"no change, budget stays ${budget:,.0f}")
-        base_rec["notified"] = telegram(f"{TITLE} | v4 | {'LIVE' if live else 'DRY RUN'} | {uk_now:%a %d %b %H:%M} UK\n"
-                                        + base_rec["note"], html_mode=False)
-        log_line(base_rec)
-        return base_rec
-    if kind in ("idle", "eod_late") or (kind == "check" and c.isoformat() in ds.get("evals", [])) or \
+        return _alert_rec(base_rec, live, uk_now, f"END OF DAY {key} NOT DECIDED before the first ad hour (all runs "
+                          f"00:50-06:50 failed?) - no change, budget stays ${budget:,.0f}")
+    if kind == "eod_late" or (kind == "check" and c.isoformat() in ds.get("evals", [])) or \
             (kind == "eod" and key in v["eod"]):
-        base_rec["note"] = ("no check for this cutoff" if kind == "idle" else
-                            "already decided for this cutoff / day - nothing to do (no double action)")
+        base_rec["note"] = "already decided for this cutoff / day - nothing to do (no double action)"
+        if warnings:
+            base_rec["warnings"] = warnings
+            st["v4"] = v; store.save(st)
         log_line(base_rec)
         return base_rec
+    if kind == "check" and new_ds:
+        ds["start_budget"] = budget
 
     status = camp["status"] if not cproblems else "MISCONFIGURED (" + "; ".join(cproblems) + ")"
-    manual, floor, extra = [], None, {}
+    manual, mev, floor, extra, applied = [], [], None, {}, None
     try:
-        manual = manual_changes(gads.budget_events(now_utc), st.get("writes"), now_utc)
+        hours_back = max(3, int((now_utc - uk_midnight(day)).total_seconds() // 3600) + 2)
+        events = gads.budget_events(now_utc, hours=hours_back)
+        manual = manual_changes(events, st.get("writes"), now_utc)
+        mev = manual_events(events, st.get("writes"))
     except Exception as e:                    # noqa: BLE001
         manual = None; extra["manual_error"] = type(e).__name__
+    if kind == "check" and live and mev:      # B3: the owner's change resets the day's undo stack / order count
+        ds, applied = apply_manual(ds, day, mev)
     if kind == "check":
         ad_start = ad_day_start(day, sched)
         cf = count_from(ds, ad_start)
@@ -609,12 +695,22 @@ def run_v4(now_utc, cfg, live, store):
     snap = Snap4(cutoff=fig["cutoff"], budget=budget, spend_gbp=fig["spend_gbp"], sales_gbp=fig["sales_gbp"],
                  new_orders=fig["new_orders"], blended=fig["_blended_raw"], is_check=True, floor=floor,
                  problems=tuple(problems), live=live, manual_recent=tuple(manual), campaign_status=status)
+    manual_today = [m for m in mev if m[0].astimezone(UK).date() == day]
     if kind == "check":
         dec, ds2 = decide_check(cfg, snap, ds)
     else:
-        dec, ds2 = decide_eod(cfg, day, snap, False), None
-    if not live and manual:
-        dec["reasons"].append("manual budget change seen (" + "; ".join(manual) + ") - ignored in dry run")
+        prev = (v["eod"].get((day - dt.timedelta(days=1)).isoformat()) or {}).get("budget_after")
+        start = (v["days"].get(key) or {}).get("start_budget") or prev or cfg.base
+        dec, ds2 = decide_eod(cfg, day, snap, False, manual_today=tuple(manual_today) if live else (),
+                              start_budget=start), None
+    dec["reasons"] = warnings + dec["reasons"]
+    if applied:
+        dec["reasons"].append(f"Manual budget change at {applied[0].astimezone(UK):%H:%M} UK (${applied[1]:,.0f}->"
+                              f"${applied[2]:,.0f}): undo stack cleared, new orders now count from that moment")
+    if not live and manual_today:
+        dec["reasons"].append("manual budget change(s) today (" + "; ".join(
+            f"{t.astimezone(UK):%H:%M} ${o:,.0f}->${n:,.0f}" for t, o, n, _ in manual_today) +
+            ") - ignored in dry run (live would pause 60 min, clear the undo stack and skip the end-of-day reset)")
 
     judged = dec["action"] not in ("hold_error", "paused")
     change = dec["action"] in CHANGE4 and abs(dec["budget_after"] - budget) >= 0.5
@@ -629,14 +725,13 @@ def run_v4(now_utc, cfg, live, store):
     if change and live:
         # mark the cutoff / day as decided BEFORE writing: a crash after the write can never cause a second write
         commit(ds2, eod_rec); st["v4"] = v; store.save(st)
+        target, _WROTE = dec["budget_after"], None
         try:
-            ok = _write(st, budget, dec["budget_after"], dec)
+            ok = _write(st, budget, target, dec)
         except Exception as e:                # noqa: BLE001
-            ok = False
-            dec["reasons"].append(f"WRITE FAILED: {type(e).__name__}: {str(e)[:150]} - budget unchanged")
-            dec["would"] = {"action": dec["action"], "new": dec["budget_after"]}; dec["action"] = "write_failed"
-        if not ok:                            # nothing changed: keep "judged" but undo the stack / wait effects
-            dec["budget_after"] = budget
+            ok = _after_write_error(st, budget, target, dec, e)
+        if not ok:                            # nothing (known) changed: keep "judged" but undo the stack / wait effects
+            dec["budget_after"] = dec.get("new", budget) if dec.get("new") is not None else budget
             if kind == "check":
                 keep = dict(ds, evals=ds2["evals"]); commit(keep, None)
             else:                             # a reset is absolute (not x / ÷): safe to retry at the next run
@@ -644,6 +739,8 @@ def run_v4(now_utc, cfg, live, store):
     else:
         if judged:
             commit(ds2, eod_rec)
+        elif applied and kind == "check":
+            v["days"][key] = ds               # keep the manual reset even when this check could not decide
         if change and not live:
             v["virtual_budget"] = dec["budget_after"]
     if kind == "eod" and judged:                 # the new UK day starts with an empty undo stack
@@ -655,7 +752,9 @@ def run_v4(now_utc, cfg, live, store):
     store.save(st)
 
     rate = (fig.get("usd_gbp") or {}).get("rate")
-    foot = [f"Window {fig['window_start'].astimezone(UK):%d %b %H:%M}-{fig['cutoff'].astimezone(UK):%H:%M} UK "
+    end_lbl = ("24:00" if fig["cutoff"] == uk_midnight(fig["window_start"].astimezone(UK).date() + dt.timedelta(days=1))
+               else f"{fig['cutoff'].astimezone(UK):%H:%M}")
+    foot = [f"Window {fig['window_start'].astimezone(UK):%d %b %H:%M}-{end_lbl} UK "
             f"(through the last settled hour) | all-campaign spend ${fig['spend_usd']:,.2f} x {rate} USD→GBP "
             f"= £{fig['spend_gbp']:,.2f} | true sales £{fig['sales_gbp']:,.2f} ({fig['orders_day']} orders) | "
             f"refunds today (not subtracted) " + ("n/a" if fig.get("refunds_gbp") is None else
@@ -664,13 +763,54 @@ def run_v4(now_utc, cfg, live, store):
     if kind == "check":
         foot.append(f"New orders since {fig['count_from'].astimezone(UK):%H:%M}: {fig['new_orders']} | stack "
                     f"{dec.get('stack', ds.get('stack'))} | wait {dec.get('wait', ds.get('wait'))} | gate £{cfg.gate_spend_gbp:g} | "
-                    + (f"NY floor ${floor:,.2f}" if floor is not None else "NY floor n/a"))
+                    + (f"NY floor ${floor:,.2f}" if floor is not None else "NY floor n/a")
+                    + (f" | cap ${cfg.max_budget:,.0f}" if cfg.max_budget > 0 else " | no cap"))
     rec = dict(base_rec, figures={k: val for k, val in fig.items() if not k.startswith("_")}, decision=dec,
-               manual_recent=manual, floor=floor, problems=problems, **extra,
+               manual_recent=manual, manual_today=[(t.isoformat(), o, n, cl) for t, o, n, cl in manual_today],
+               floor=floor, problems=problems, warnings=warnings, **extra,
                day_state=v["days"].get(key) if kind == "check" else v["eod"].get(key))
+    rec["foot"] = foot
     rec["notified"] = telegram(message4(live, uk_now, dec, v["rows"][-8:], foot))
     log_line(rec)
     return rec
+
+
+def _after_write_error(st, old, new, dec, e):
+    """B1: set_budget (or the verify read) raised. Re-read the budget and report what is TRUE.
+    -> True when the new amount is in place (treated as a successful write)."""
+    global _WROTE
+    newm, oldm = int(round(new * 1e6)), int(round(old * 1e6))
+    err = f"{type(e).__name__}: {str(e)[:150]}"
+    returned = _WROTE is not None                # set_budget itself returned before the error
+    try:
+        now_m = gads.campaign()["amount_micros"]
+    except Exception as e2:                   # noqa: BLE001
+        now_m = None
+        reread = f"re-read failed ({type(e2).__name__})"
+    if now_m == newm or (now_m is None and returned):
+        if not returned:
+            st.setdefault("writes", []).append({"at": dt.datetime.now(UTC).isoformat(), "old_micros": oldm,
+                                                "new_micros": newm})
+            _WROTE = (float(old), float(new), dt.datetime.now(UTC).isoformat())
+        dec["verified"] = True if now_m == newm else None
+        dec.setdefault("reasons", []).append(
+            f"budget write raised {err}, but " + (f"a re-read shows ${new:,.2f}: the write WAS applied" if now_m == newm
+                                                  else f"set_budget had returned and {reread}: the write was sent, "
+                                                       "NOT verified - check the account"))
+        return True
+    dec["would"] = {"action": dec["action"], "new": new}
+    dec["action"] = "write_failed"
+    if now_m == oldm:
+        dec["new"] = old
+        dec.setdefault("reasons", []).append(f"WRITE FAILED: {err} - a re-read shows the budget unchanged at ${old:,.2f}")
+    elif now_m is None:
+        dec["new"] = None
+        dec.setdefault("reasons", []).append(f"WRITE FAILED: {err} - {reread}: the budget is UNKNOWN, check the account")
+    else:
+        dec["new"] = now_m / 1e6
+        dec.setdefault("reasons", []).append(f"WRITE FAILED: {err} - a re-read shows ${now_m / 1e6:,.2f} (neither the old "
+                                             f"${old:,.2f} nor the new ${new:,.2f}) - check the account")
+    return False
 
 
 def auto_mode(now_utc):
@@ -680,7 +820,17 @@ def auto_mode(now_utc):
     return "window"
 
 
+def wrote_note():
+    if _WROTE:
+        o, n, at = _WROTE
+        return (f"A budget write WAS made before the failure: ${o:,.0f} → ${n:,.0f} (at {at}). "
+                "Check the account and the state file.")
+    return "Nothing was written."
+
+
 def main(argv=None):
+    global _WROTE
+    _WROTE = None
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["auto", "window", "hourly", "reset"], default=os.environ.get("SURF_MODE") or "auto")
     a = ap.parse_args(argv)
@@ -697,8 +847,8 @@ def main(argv=None):
         except Exception as e:                # noqa: BLE001
             traceback.print_exc()
             msg = (f"{TITLE} | v4 | {'LIVE' if live else 'DRY RUN'} | {uk:%a %d %b %H:%M} UK\nFAILED: "
-                   f"{type(e).__name__}: {str(e)[:300]}\nNothing was written.")
-            log_line({"mode": "v4", "ruleset": "v4", "at": now.isoformat(), "live": live,
+                   f"{type(e).__name__}: {str(e)[:300]}\n{wrote_note()}")
+            log_line({"mode": "v4", "ruleset": "v4", "at": now.isoformat(), "live": live, "wrote": _WROTE,
                       "error": f"{type(e).__name__}: {str(e)[:300]}", "notified": telegram(msg, html_mode=False)})
             return 1
     if mode == "idle":
@@ -715,7 +865,7 @@ def main(argv=None):
     except Exception as e:                    # noqa: BLE001
         traceback.print_exc()
         msg = (f"{TITLE} | {ruleset()} | {'LIVE' if live else 'DRY RUN'} | {uk:%a %d %b %H:%M} UK\nFAILED ({mode}): "
-               f"{type(e).__name__}: {str(e)[:300]}\nNothing was written.")
+               f"{type(e).__name__}: {str(e)[:300]}\n{wrote_note()}")
         log_line({"mode": mode, "at": now.isoformat(), "live": live, "error": f"{type(e).__name__}: {str(e)[:300]}",
                   "notified": telegram(msg, html_mode=False)})
         return 1

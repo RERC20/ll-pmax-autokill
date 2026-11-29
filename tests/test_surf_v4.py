@@ -74,20 +74,25 @@ class Config(unittest.TestCase):
                           C.gate_spend_gbp, C.wait_checks), (300.0, 2.0, 1.85, 2.0, 1.5, 0.5, 2, 25.0, 1))
 
     def test_every_threshold_env_configurable(self):
-        env = {"SURF4_BASE": "250", "SURF4_RAISE_ROAS": "2.2", "SURF4_UNDO_ROAS": "1.7", "SURF4_KEEP_ROAS": "2.1",
+        env = {"SURF4_BASE": "350", "SURF4_RAISE_ROAS": "2.2", "SURF4_UNDO_ROAS": "1.7", "SURF4_KEEP_ROAS": "2.1",
                "SURF4_RAISE_MULT": "2", "SURF4_CUT_MULT": "0.6", "SURF4_MIN_NEW_ORDERS": "3",
                "SURF4_GATE_SPEND_GBP": "40", "SURF4_WAIT_CHECKS": "2", "SURF4_SETTLE_MIN": "40", "SURF4_NY_FLOOR": "0",
-               "SURF4_BUFFER": "0.2"}
+               "SURF4_BUFFER": "0.2", "SURF4_MAX_BUDGET": "2400", "SURF4_MAX_CARRY_MULT": "2", "SURF4_FX_MIN": "0.6",
+               "SURF4_FX_MAX": "0.9"}
         c = Cfg4.from_env(env)
         self.assertEqual((c.base, c.raise_roas, c.undo_roas, c.keep_roas, c.raise_mult, c.cut_mult, c.min_new_orders,
                           c.gate_spend_gbp, c.wait_checks, c.settle_min, c.ny_floor, c.buffer),
-                         (250.0, 2.2, 1.7, 2.1, 2.0, 0.6, 3, 40.0, 2, 40, 0, 0.2))
+                         (350.0, 2.2, 1.7, 2.1, 2.0, 0.6, 3, 40.0, 2, 40, 0, 0.2))
+        self.assertEqual((c.max_budget, c.max_carry_mult, c.fx_min, c.fx_max), (2400.0, 2.0, 0.6, 0.9))
+        self.assertEqual((C.max_budget, C.max_carry_mult, C.fx_min, C.fx_max), (0.0, 0.0, 0.5, 1.0))   # off by default
         self.assertEqual(Cfg4.from_env({"SURF4_BASE": ""}), Cfg4())
 
     def test_invalid_values_refused(self):
         for k, v in (("SURF4_RAISE_MULT", "1"), ("SURF4_CUT_MULT", "1"), ("SURF4_CUT_MULT", "0"),
                      ("SURF4_UNDO_ROAS", "2.5"), ("SURF4_SETTLE_MIN", "60"), ("SURF4_BASE", "0"),
-                     ("SURF4_WAIT_CHECKS", "-1")):
+                     ("SURF4_WAIT_CHECKS", "-1"), ("SURF4_BASE", "299.99"), ("SURF4_RAISE_MULT", "2.01"),
+                     ("SURF4_MAX_BUDGET", "200"), ("SURF4_MAX_BUDGET", "-1"), ("SURF4_MAX_CARRY_MULT", "0.5"),
+                     ("SURF4_FX_MIN", "1.2")):
             with self.assertRaises(ValueError, msg=k):
                 Cfg4.from_env({k: v})
 
@@ -458,13 +463,16 @@ class Fake:
         self.data_calls = 0
 
     def campaign(self, a=None):
+        if "campaign" in self.fail:
+            raise RuntimeError("Google Ads down")
         return {"id": "1", "name": "t", "status": self.status, "serving_status": "SERVING",
                 "budget_rn": run.gads.BUDGET_RN, "amount_micros": self.micros, "explicitly_shared": False, "period": "DAILY"}
 
     def schedule_rows(self, a=None):
         return ROWS
 
-    def budget_events(self, now, a=None):
+    def budget_events(self, now, a=None, hours=3):
+        self.events_hours = hours
         if "events" in self.fail:
             raise RuntimeError("boom")
         return self.events
@@ -491,6 +499,12 @@ class Fake:
             raise RuntimeError("x")
         return [o for o in self.orders if o.get("refunds")]
 
+    def testing_spend(self, ny_from, ny_to, a=None):
+        if "testing" in self.fail:
+            raise RuntimeError("Google Ads HTTP 500")
+        seg = self.testing if getattr(self, "testing", None) is not None else self.hours
+        return seg, {}
+
     def account_hours(self, f, t, a=None):
         if "ads" in self.fail:
             raise RuntimeError("Google Ads HTTP 503")
@@ -511,7 +525,9 @@ class RunV4(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         os.environ["SURF_DATA_DIR"] = self.tmp.name
         self.store = run.Store(os.path.join(self.tmp.name, "s.json"))
+        self.store.save(self.store.load())              # an existing state file, as on the Railway volume
         self.msgs, self.logs = [], []
+        self.volume = True
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -522,10 +538,12 @@ class RunV4(unittest.TestCase):
     def go(self, f, now, live=False, cfg=None):
         sent = lambda text, html_mode=True: self.msgs.append(text) or True     # noqa: E731
         with mock.patch.multiple(run.gads, campaign=f.campaign, schedule_rows=f.schedule_rows,
-                                 budget_events=f.budget_events, ny_day_spend=f.ny_day_spend, set_budget=f.set_budget), \
+                                 budget_events=f.budget_events, ny_day_spend=f.ny_day_spend, set_budget=f.set_budget,
+                                 testing_spend=f.testing_spend), \
                 mock.patch.multiple(run.data4, store_orders=f.store_orders, refund_orders=f.refund_orders,
                                     account_hours=f.account_hours, usd_gbp=f.usd_gbp), \
                 mock.patch.object(run, "Shop", lambda env: mock.Mock(gql=None)), \
+                mock.patch.object(run, "on_volume", lambda p: self.volume), \
                 mock.patch.object(run, "telegram", sent), mock.patch.object(run, "log_line", self.logs.append):
             return run.run_v4(now, cfg or Cfg4(), live, self.store)
 
@@ -845,7 +863,8 @@ class Backtest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             backtest4.run(tiny_dataset(), ROWS, [], d, dt.date(2026, 11, 17), dt.date(2026, 11, 18))
             for f in ("decisions_A.csv", "decisions_B.csv", "decisions_C_sensitivity_1.3.csv", "per_day_flat_A.csv",
-                      "per_day_flat_B.csv", "per_day_actual.csv", "hourly_B.csv", "summary.json"):
+                      "per_day_flat_B.csv", "per_day_actual.csv", "hourly_B.csv", "summary.json", "cap_scenarios.csv",
+                      "method_checks.csv", "per_day_saturating_B.csv"):
                 self.assertTrue(os.path.exists(os.path.join(d, f)), f)
             with open(os.path.join(d, "summary.json")) as fh:
                 sm = json.load(fh)
@@ -854,3 +873,316 @@ class Backtest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ============================================================================================ audit fixes (30 Nov)
+def manual_ev(t_utc, old, new, client="GOOGLE_ADS_WEB_CLIENT"):
+    return {"changeEvent": {"changeDateTime": t_utc.astimezone(NY).strftime("%Y-%m-%d %H:%M:%S"), "clientType": client,
+                            "newResource": {"campaignBudget": {"amountMicros": str(int(new * 1e6))}},
+                            "oldResource": {"campaignBudget": {"amountMicros": str(int(old * 1e6))}}}}
+
+
+class AuditPure(unittest.TestCase):
+    def test_r1_cap_limits_a_raise_and_holds_at_the_cap(self):
+        c = Cfg4(max_budget=1200)
+        d, st = decide_check(c, snap(2.5, budget=1013.0), None)
+        self.assertEqual((d["action"], d["budget_after"], st["stack"]), ("raise", 1200.0, [1013.0]))
+        self.assertIn("capped", d["reason"])
+        d, st = decide_check(c, snap(2.5, budget=1200.0), None)
+        self.assertEqual((d["action"], d["budget_after"], st["stack"], st["raises"]), ("hold_cap", 1200.0, [], 0))
+        self.assertEqual(decide_check(C, snap(2.5, budget=1200.0), None)[0]["budget_after"], 1800.0)   # 0 = no cap
+
+    def test_r1_carry_limit_at_end_of_day(self):
+        s = Snap4(cutoff=uk(28, 0), budget=1013.0, spend_gbp=100.0, sales_gbp=250.0, blended=2.5)
+        d = decide_eod(Cfg4(max_carry_mult=2), dt.date(2026, 11, 27), s, False, start_budget=300.0)
+        self.assertEqual((d["action"], d["budget_after"]), ("eod_keep_capped", 600.0))
+        s2 = Snap4(cutoff=uk(28, 0), budget=500.0, spend_gbp=100.0, sales_gbp=250.0, blended=2.5)
+        self.assertEqual(decide_eod(Cfg4(max_carry_mult=2), dt.date(2026, 11, 27), s2, False, start_budget=300.0)["action"],
+                         "eod_keep")
+        self.assertEqual(decide_eod(C, dt.date(2026, 11, 27), s, False, start_budget=300.0)["action"], "eod_keep")
+
+    def test_r1_hard_limits_refuse_to_start(self):
+        for env in ({"SURF4_BASE": "200"}, {"SURF4_RAISE_MULT": "3"}):
+            with self.assertRaises(ValueError):
+                Cfg4.from_env(env)
+        self.assertEqual(Cfg4.from_env({"SURF4_BASE": "300", "SURF4_RAISE_MULT": "2"}).raise_mult, 2.0)
+
+    def test_b3_manual_events_and_apply(self):
+        own = [{"at": uk(27, 10, 51).isoformat(), "new_micros": 450_000_000}]
+        evs = [manual_ev(uk(27, 10, 51), 300, 450), manual_ev(uk(27, 12, 10), 450, 1000), manual_ev(uk(26, 22), 300, 500)]
+        m = rules4.manual_events(evs, own)
+        self.assertEqual([(t, o, n) for t, o, n, _ in m], [(uk(26, 22), 300.0, 500.0), (uk(27, 12, 10), 450.0, 1000.0)])
+        ds = dict(new_day_state(), stack=[300.0], wait=1, last_raise_cutoff=uk(27, 10).isoformat())
+        ds2, ap = rules4.apply_manual(ds, dt.date(2026, 11, 27), m)
+        self.assertEqual((ds2["stack"], ds2["wait"], ds2["manual_at"], ap[2]), ([], 0, uk(27, 12, 10).isoformat(), 1000.0))
+        self.assertEqual(count_from(ds2, uk(27, 7)), uk(27, 12, 10))
+        ds3, ap = rules4.apply_manual(dict(ds2, stack=[1000.0]), dt.date(2026, 11, 27), m)    # already seen: idempotent
+        self.assertEqual((ds3["stack"], ap), ([1000.0], None))
+        self.assertEqual(rules4.apply_manual(ds, dt.date(2026, 11, 28), m)[1], None)        # other day's events
+
+    def test_b3_eod_keeps_the_owners_budget_live_only(self):
+        s = Snap4(cutoff=uk(28, 0), budget=1000.0, spend_gbp=300.0, sales_gbp=300.0, blended=1.0, live=True)
+        mt = ((uk(27, 12, 10), 450.0, 1000.0, "WEB"),)
+        d = decide_eod(C, dt.date(2026, 11, 27), s, False, manual_today=mt)
+        self.assertEqual((d["action"], d["budget_after"]), ("eod_keep_manual", 1000.0))
+        self.assertIn("SKIPPED", d["reason"])
+        self.assertEqual(decide_eod(C, dt.date(2026, 11, 27), s, False)["action"], "eod_reset")
+
+
+class AuditRun(RunV4):
+    def test_b1_timeout_after_google_applied_is_a_success(self):        # = audit proof_bugs.test_timeout_after_apply
+        h, o = day27(); f = Fake(hours=h, orders=o)
+        real = f.set_budget
+
+        def applied_then_timeout(m, a=None):
+            real(m); raise TimeoutError("read timeout")
+        f.set_budget = applied_then_timeout
+        rec = self.go(f, uk(27, 10, 50), live=True)
+        d = rec["decision"]; st = self.store.load()
+        self.assertEqual((f.micros, d["action"], d["budget_after"], d["verified"]), (450_000_000, "raise", 450.0, True))
+        self.assertEqual(st["v4"]["days"]["2026-11-27"]["stack"], [300.0])
+        self.assertEqual([w["new_micros"] for w in st["writes"]], [450_000_000])
+        self.assertIn("WAS applied", " ".join(d["reasons"]))
+        self.assertNotIn("budget unchanged", self.msgs[-1])
+
+    def test_b1_failure_reports_the_reread_truthfully(self):
+        h, o = day27()
+        for applied, expect in ((None, "unchanged at $300.00"), (500_000_000, "re-read shows $500.00"), ("fail", "UNKNOWN")):
+            with self.subTest(applied=applied):
+                self.fresh()
+                f = Fake(hours=h, orders=o)
+
+                def bad_write(m, a=None, applied=applied):
+                    if isinstance(applied, int):
+                        f.micros = applied
+                    if applied == "fail":
+                        f.fail["campaign"] = 1
+                    raise RuntimeError("mutate HTTP 500")
+                f.set_budget = bad_write
+                rec = self.go(f, uk(27, 10, 50), live=True)
+                d = rec["decision"]
+                self.assertEqual(d["action"], "write_failed")
+                self.assertIn(expect, " ".join(d["reasons"]))
+                self.assertEqual(self.store.load()["v4"]["days"]["2026-11-27"]["stack"], [])
+                if applied == 500_000_000:
+                    self.assertEqual(d["budget_after"], 500.0)
+
+    def test_b2_main_reports_a_write_made_before_a_crash(self):    # = audit proof_bugs.test_main_msg_after_write
+        h, o = day27(); f = Fake(hours=h, orders=o)
+        real_save, n = self.store.save, {"i": 0}
+
+        def flaky(st):
+            n["i"] += 1
+            if n["i"] == 2:
+                raise OSError("disk full")
+            real_save(st)
+        now = uk(27, 10, 50)
+
+        class D(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now
+        msgs = []
+        with mock.patch.object(self.store, "save", flaky), mock.patch.object(run, "Store", lambda: self.store), \
+                mock.patch.dict(os.environ, {"SURF_RULESET": "v4", "SURF_LIVE": "1"}), \
+                mock.patch.object(run.dt, "datetime", D), \
+                mock.patch.multiple(run.gads, campaign=f.campaign, schedule_rows=f.schedule_rows,
+                                    budget_events=f.budget_events, ny_day_spend=f.ny_day_spend,
+                                    set_budget=f.set_budget, testing_spend=f.testing_spend), \
+                mock.patch.multiple(run.data4, store_orders=f.store_orders, refund_orders=f.refund_orders,
+                                    account_hours=f.account_hours, usd_gbp=f.usd_gbp), \
+                mock.patch.object(run, "Shop", lambda env: mock.Mock(gql=None)), \
+                mock.patch.object(run, "on_volume", lambda p: True), \
+                mock.patch.object(run.traceback, "print_exc", lambda: None), \
+                mock.patch.object(run, "telegram", lambda text, html_mode=True: msgs.append(text) or True), \
+                mock.patch.object(run, "log_line", lambda r: None):
+            rc = run.main(["--mode", "auto"])
+        self.assertEqual((rc, f.writes), (1, [450_000_000]))
+        self.assertIn("A budget write WAS made before the failure: $300 → $450", msgs[-1])
+        self.assertNotIn("Nothing was written", msgs[-1])
+
+    def test_b2_failure_without_write_still_says_nothing_written(self):
+        msgs = []
+        with mock.patch.dict(os.environ, {"SURF_RULESET": "v4"}), \
+                mock.patch.object(run, "run_v4", side_effect=RuntimeError("x")), \
+                mock.patch.object(run.traceback, "print_exc", lambda: None), \
+                mock.patch.object(run, "telegram", lambda t, html_mode=True: msgs.append(t) or True), \
+                mock.patch.object(run, "log_line", lambda r: None):
+            run._WROTE = (1.0, 2.0, "stale from an earlier run")
+            self.assertEqual(run.main([]), 1)
+        self.assertIn("Nothing was written", msgs[-1])        # main() clears the flag at start
+
+    def test_r1_main_refuses_to_start_on_hard_limits(self):
+        msgs = []
+        with mock.patch.dict(os.environ, {"SURF_RULESET": "v4", "SURF4_BASE": "200"}), \
+                mock.patch.object(run, "run_v4") as rv, \
+                mock.patch.object(run.traceback, "print_exc", lambda: None), \
+                mock.patch.object(run, "telegram", lambda t, html_mode=True: msgs.append(t) or True), \
+                mock.patch.object(run, "log_line", lambda r: None):
+            self.assertEqual(run.main([]), 1)
+        rv.assert_not_called(); self.assertIn("SURF4_BASE must be >= 300", msgs[-1])
+
+    def test_b3_manual_change_clears_stack_and_restarts_order_count(self):
+        h, o = day27()
+        f = Fake(hours=h, orders=o)
+        self.go(f, uk(27, 10, 50), live=True)                       # raise 300 -> 450, stack [300]
+        f.micros = 1_000_000_000                                    # the owner sets $1,000 at 12:10
+        f.events = [manual_ev(uk(27, 12, 10), 450, 1000)]
+        rec = self.go(f, uk(27, 12, 50), live=True)                 # within 60 min: paused, but stack cleared
+        self.assertEqual(rec["decision"]["action"], "paused")
+        self.assertEqual(self.store.load()["v4"]["days"]["2026-11-27"]["stack"], [])
+        self.assertGreaterEqual(f.events_hours, 14)                 # looks back to UK midnight
+        rec = self.go(f, uk(27, 13, 50), live=True)                 # blended 60/48 = 1.25: no raise of today's to undo
+        d = rec["decision"]
+        self.assertEqual((d["action"], d["budget_after"]), ("cut", 500.0))          # NOT undo to $300
+        self.assertEqual(rec["figures"]["count_from"], uk(27, 12, 10))
+        self.assertEqual(f.writes[-1], 500_000_000)
+
+    def test_b3_end_of_day_keeps_owner_budget_and_says_so(self):
+        h, o = day27(spend_per_hour=10.0, orders_at=())
+        f = Fake(budget=1000.0, hours=h, orders=o, events=[manual_ev(uk(27, 15, 0), 300, 1000)])
+        rec = self.go(f, uk(28, 0, 50), live=True)
+        self.assertEqual((rec["decision"]["action"], f.writes), ("eod_keep_manual", []))
+        self.assertIn("reset SKIPPED", self.msgs[-1])
+        self.fresh()
+        rec = self.go(Fake(budget=1000.0, hours=h, orders=o, events=[manual_ev(uk(27, 15, 0), 300, 1000)]), uk(28, 0, 50))
+        self.assertEqual(rec["decision"]["action"], "eod_reset")    # dry run: rule as written, with a note
+        self.assertIn("ignored in dry run", " ".join(rec["decision"]["reasons"]))
+
+    def test_b4_live_holds_on_untrusted_state(self):
+        h, o = day27()
+        cases = (("missing", lambda: os.remove(self.store.path), True),
+                 ("corrupt", lambda: self.store.path.write_text("{not json"), True),
+                 ("volume", lambda: None, False))
+        for name, breakit, vol in cases:
+            with self.subTest(name=name):
+                self.fresh(); breakit(); self.volume = vol
+                before = self.store.path.read_text() if self.store.path.exists() else None
+                f = Fake(hours=h, orders=o)
+                rec = self.go(f, uk(27, 10, 50), live=True)
+                self.assertNotIn("decision", rec); self.assertEqual(f.writes, []); self.assertEqual(f.data_calls, 0)
+                self.assertIn("NO CHANGE - HOLD", self.msgs[-1])
+                after = self.store.path.read_text() if self.store.path.exists() else None
+                self.assertEqual(before, after)                     # nothing saved over the evidence
+
+    def test_b4_new_state_allowed_explicitly_and_dry_run_warns(self):
+        h, o = day27()
+        os.remove(self.store.path)
+        with mock.patch.dict(os.environ, {"SURF4_NEW_STATE_OK": "1"}):
+            self.assertEqual(self.go(Fake(hours=h, orders=o), uk(27, 10, 50), live=True)["decision"]["action"], "raise")
+        self.fresh(); self.store.path.write_text("{not json")
+        rec = self.go(Fake(hours=h, orders=o), uk(27, 10, 50))
+        self.assertEqual(rec["decision"]["action"], "raise")
+        self.assertIn("WARNING (dry run continues)", " ".join(rec["warnings"]))
+
+    def test_b5_first_live_run_drops_the_dry_run_path(self):
+        h, o = day27()
+        f = Fake(hours=h, orders=o)
+        self.go(f, uk(27, 10, 50))                                  # dry: virtual 450, stack [300]
+        f.micros, f.orders = 1_000_000_000, []                      # live budget $1,000; bad numbers from now on
+        rec = self.go(f, uk(27, 11, 50), live=True)
+        d = rec["decision"]
+        self.assertEqual((d["action"], d["budget_after"]), ("cut", 500.0))           # not "undo" to the dry $300
+        self.assertIn("first LIVE run", " ".join(rec["warnings"]))
+        v = self.store.load()["v4"]
+        self.assertEqual((v["virtual_budget"], v["last_mode"]), (None, "live"))
+        rec = self.go(f, uk(27, 12, 50), live=True)                 # only the first live run clears
+        self.assertEqual(rec["warnings"], [])
+
+    def test_b7_fx_out_of_range_holds(self):
+        h, o = day27()
+        for rate in (1.27, 0.4):
+            with self.subTest(rate=rate):
+                self.fresh()
+                rec = self.go(Fake(hours=h, orders=o, rate=rate), uk(27, 10, 50))
+                self.assertEqual(rec["decision"]["action"], "hold_error")
+                self.assertIn("outside 0.5-1", rec["decision"]["reason"])
+
+    def test_b8_testing_spend_required_for_the_judged_hour(self):
+        h, o = day27()
+        f = Fake(hours=h, orders=o); f.testing = dict(h); f.testing[uk(27, 9)] = 0.0
+        rec = self.go(f, uk(27, 10, 50))
+        self.assertEqual(rec["decision"]["action"], "hold_error")
+        self.assertIn("no Testing spend", rec["decision"]["reason"])
+        self.fresh()
+        f = Fake(hours=h, orders=o); f.fail["testing"] = 1
+        self.assertEqual(self.go(f, uk(27, 10, 50))["decision"]["action"], "hold_error")
+        self.fresh()
+        rec = self.go(Fake(hours=h, orders=o), uk(27, 10, 50))
+        self.assertEqual(rec["figures"]["judged_hour_testing_usd"], 10.0)
+
+    def test_b9_footer_shows_24_00_for_the_end_of_day(self):
+        h, o = day27(spend_per_hour=10.0, orders_at=())
+        rec = self.go(Fake(hours=h, orders=o), uk(28, 0, 50))
+        self.assertIn("27 Nov 00:00-24:00 UK", rec["foot"][0])
+        self.fresh()
+        rec = self.go(Fake(hours=h, orders=o), uk(27, 10, 50))
+        self.assertIn("27 Nov 00:00-10:00 UK", rec["foot"][0])
+
+    def test_r1_live_carry_cap_writes_the_limit(self):
+        h, o = day27(spend_per_hour=1.0, orders_at=((8, 10), (9, 30), (10, 10), (10, 40)))
+        f = Fake(hours=h, orders=o)
+        cfg = Cfg4(max_carry_mult=2)
+        self.go(f, uk(27, 10, 50), live=True, cfg=cfg); self.go(f, uk(27, 11, 50), live=True, cfg=cfg)   # 300->450->675
+        rec = self.go(f, uk(28, 0, 50), live=True, cfg=cfg)
+        self.assertEqual((rec["decision"]["action"], rec["decision"]["budget_after"]), ("eod_keep_capped", 600.0))
+        self.assertEqual(f.writes[-1], 600_000_000)
+
+
+class BacktestFixes(unittest.TestCase):
+    """Verifier 1 (30 Nov): timing, whole orders, saturating curve, cap / carry scenarios."""
+    def ds(self):
+        return tiny_dataset(sales_hours=(8, 9, 10, 10, 11, 11, 12, 12))
+
+    def test_consecutive_changes_each_apply_from_the_next_hour(self):
+        data = backtest4.Data(self.ds())
+        log, _, hourly = backtest4.simulate(data, [dt.date(2026, 11, 17)], SCHED, backtest4.budget_path([]), "B")
+        ups = [(r["data_through_uk"], r["budget_after"]) for r in log if r["action"] == "raise"][:2]
+        self.assertEqual(ups, [("17 Nov 10:00", 450.0), ("17 Nov 11:00", 675.0)])
+        hb = {r["uk_hour"]: r["budget_usd"] for r in hourly}
+        self.assertEqual((hb["10:00"], hb["11:00"], hb["12:00"]), (300.0, 450.0, 675.0))
+
+    def test_legacy_timing_reproduces_the_first_build_bug(self):
+        data = backtest4.Data(self.ds())
+        log, _, hourly = backtest4.simulate(data, [dt.date(2026, 11, 17)], SCHED, backtest4.budget_path([]), "B",
+                                            legacy_timing=True)
+        ups = [(r["data_through_uk"], r["budget_after"]) for r in log if r["action"] == "raise"][:2]
+        self.assertEqual(ups, [("17 Nov 10:00", 450.0), ("17 Nov 11:00", 675.0)])     # same decisions...
+        hb = {r["uk_hour"]: r["budget_usd"] for r in hourly}
+        self.assertEqual(hb["11:00"], 300.0)                                   # ...but the $450 hour was lost
+
+    def test_whole_orders_only(self):
+        self.assertEqual(backtest4.extra_orders(79.0, 40.0), 1.0)
+        self.assertEqual(backtest4.extra_orders(39.9, 40.0), 0.0)
+        self.assertEqual(backtest4.extra_orders(-50.0, 40.0), -1.0)           # removed spend: whole orders too
+        self.assertAlmostEqual(backtest4.extra_orders(39.9, 40.0, "window_floor"), 0.9975)
+        hrs = [(uk(17, h), 10.0, 10.0, 0.0, 0, 0.6) for h in range(7, 10)]     # three 0.6 fractions
+        self.assertEqual(backtest4._fig(hrs, dt.date(2026, 11, 17), uk(17, 10), 0.8, uk(17, 7))["new_orders"], 1)
+        hrs = [(uk(17, h), 10.0, 10.0, 0.0, 0, 0.0) for h in range(7, 10)]     # the same hours, whole orders
+        self.assertEqual(backtest4._fig(hrs, dt.date(2026, 11, 17), uk(17, 10), 0.8, uk(17, 7))["new_orders"], 0)
+
+    def test_saturating_curve(self):
+        self.assertAlmostEqual(backtest4.sat_curve(1123), 1123 ** 0.88)
+        self.assertLess(backtest4.sat_curve(4000) / backtest4.sat_curve(2000), 2 ** 0.36)
+        data = backtest4.Data(tiny_dataset(spend=500.0))                       # GBP 400/h observed: above the cap
+        path = backtest4.budget_path([["2026-11-16 00:00:00", 300.0, 600.0, "API"]])
+        _, _, hourly = backtest4.simulate(data, [dt.date(2026, 11, 17)], SCHED, path, "B", flat=True,
+                                          spend_curve="saturating")
+        h8 = [r for r in hourly if r["uk_hour"] == "08:00"][0]
+        self.assertAlmostEqual(h8["testing_gbp"], round(500 * 0.8 * backtest4.sat_curve(300) / backtest4.sat_curve(600), 2),
+                               places=2)
+
+    def test_marginals_and_cap_scenarios(self):
+        self.assertEqual((backtest4.marginal_of("B"), backtest4.marginal_of("C"), backtest4.marginal_of("1.6")), (1.9, 1.3, 1.6))
+        self.assertIsNone(backtest4.marginal_of("A"))
+        data = backtest4.Data(self.ds())
+        log, pd, _ = backtest4.simulate(data, [dt.date(2026, 11, 17)], SCHED, backtest4.budget_path([]), "1.9",
+                                        cfg=Cfg4(max_budget=450))
+        self.assertEqual(max(r["budget_after"] for r in log), 450.0)
+        self.assertIn("hold_cap", [r["action"] for r in log])
+        with tempfile.TemporaryDirectory() as d:
+            res = backtest4.run(self.ds(), ROWS, [], d, dt.date(2026, 11, 17), dt.date(2026, 11, 18))
+            sc = {(r["scenario"], r["marginal"]) for r in res["cap_scenarios"]}
+            for m in ("1.3", "1.6", "1.9"):
+                for name in ("flat $300", "no cap", "max $1,200", "max $2,400", "carry <= 2x"):
+                    self.assertIn((name, m), sc)
