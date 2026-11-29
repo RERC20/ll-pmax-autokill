@@ -1,6 +1,7 @@
 # newstore/actions.py - Shopify writes for the new-store rules. Only called when the run is LIVE (NS_LIVE=1 + --live).
 # Tags + the custom_label_1 metafield (mm-google-shopping, as the old engine writes it) + drafts. NO Google Ads writes, ever.
-# Single-campaign mode (Everly): the label is written only when the Testing listing filter serves it (_label).
+# Single mode (Everly): the w_campaign label is written only when the Testing listing filter serves it (_label);
+# lc_campaign (campaign LC mode) is the normal move to the Last Chance campaign.
 from . import config as C
 
 _TAGS = ('mutation($id:ID!,$add:[String!]!,$rm:[String!]!){tagsAdd(id:$id,tags:$add){userErrors{message}} '
@@ -47,25 +48,38 @@ def draft(shop, pid, rm=()):
     return tags(shop, pid, [], list(rm)) if (r == 'ok' and rm) else r
 
 
+def _must_stay_in_testing(value):
+    """Single mode: labels that must keep the product IN Testing - w_campaign always; lc_campaign only in in_testing LC
+    mode (in campaign LC mode lc_campaign is the normal move to the Last Chance campaign)."""
+    return C.SINGLE_CAMPAIGN and (value == C.WINNER_TAG or (value == C.LC_TAG and C.LC_MODE == 'in_testing'))
+
+
+def _skip(value, served):
+    return _must_stay_in_testing(value) and (served or {}).get(value) is not True
+
+
 def _label(shop, pid, value, served):
-    """Write the routing label - except in single-campaign mode when the Testing listing filter does not serve `value`
-    (served[value] is not True): then nothing is written and 'ok' is returned, so the identifier tags still go on and the
-    product is never taken out of Testing. `served` = {label value: True/False/None} from the run's Testing-tree check."""
-    if C.SINGLE_CAMPAIGN and (served or {}).get(value) is not True:
+    """Write the routing label - except, in single mode, a label that must keep the product in Testing while the Testing
+    listing filter does not serve it (served[value] is not True): then nothing is written and 'ok' is returned, so the
+    identifier tags still go on and the product is never taken out of Testing.
+    `served` = {label value: True/False/None} from the run's Testing-tree check."""
+    if _skip(value, served):
         return 'ok'
     return set_label(shop, pid, value)
 
 
 def label_note(value, served):
     """Text for the run log: was the label written or skipped?"""
-    if C.SINGLE_CAMPAIGN and (served or {}).get(value) is not True:
+    if _skip(value, served):
         return f'label {value} SKIPPED (Testing filter does not serve it) - tags only'
+    if C.SINGLE_CAMPAIGN and value == C.LC_TAG and C.LC_MODE == 'campaign':
+        return f'label {value} -> moves to Last Chance campaign {C.LC_CAMPAIGN_ID}'
     return f'label {value}'
 
 
 def apply(shop, d, product, run, served=None):
     """Write one decision. Label first: feed routing follows custom_label_1, so a half-done move is repaired next run.
-    Never writes to Google Ads. Single-campaign mode: never writes a label the Testing filter excludes (see _label)."""
+    Never writes to Google Ads. Single mode: never writes a w_campaign label the Testing filter excludes (see _label)."""
     today = run.isoformat()
     old_lc = [t for t in product.tags if t.startswith(C.LC_STAMP)]
     old_w = [t for t in product.tags if t.startswith(C.W_STAMP)]

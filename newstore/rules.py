@@ -26,9 +26,10 @@ from . import config as C
 RULES = ('first_sale', 'never_sold', 'weak_seller', 'zombie', 'lc_return', 'lc_draft')
 ACTION = {'first_sale': 'tag_winner', 'never_sold': 'draft', 'weak_seller': 'to_last_chance',
           'zombie': 'to_last_chance', 'lc_return': 'back_to_winners', 'lc_draft': 'draft_last_chance'}
-if C.LC_MODE == 'in_testing':      # single campaign: the product keeps serving in Testing, only its class changes
-    ACTION.update({'first_sale': 'tag_winner_stay_in_testing', 'weak_seller': 'mark_last_chance_stay_in_testing',
-                   'zombie': 'mark_last_chance_stay_in_testing', 'lc_return': 'mark_winner_stay_in_testing'})
+if C.SINGLE_CAMPAIGN:              # winners stay in Testing (no Winners campaign)
+    ACTION.update({'first_sale': 'tag_winner_stay_in_testing', 'lc_return': 'back_to_winner_in_testing'})
+if C.LC_MODE == 'in_testing':      # Last Chance as a class inside Testing
+    ACTION.update({'weak_seller': 'mark_last_chance_stay_in_testing', 'zombie': 'mark_last_chance_stay_in_testing'})
 elif C.LC_MODE == 'draft':         # no Last Chance stage
     ACTION.update({'weak_seller': 'draft_winner', 'zombie': 'draft_winner'})
 EPS = 1e-6                         # money sums are floats (day shares): "> cap" must not fire on a rounding hair

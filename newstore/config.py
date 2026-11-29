@@ -41,37 +41,48 @@ LC_CAMPAIGN_ID = _env('LC_CAMPAIGN_ID', '')
 LC_AG_ID = _env('LC_AG_ID', '')
 
 
-# ---- SINGLE-CAMPAIGN mode (Everly, owner 2026-11-30: "make it one campaign ... keep the winners in Testing") --------
+# ---- SINGLE-TESTING mode for winners (Everly, owner 2026-11-30 / 2026-12-01 01:23 Dubai) ----------------------------
 # NS_SINGLE_CAMPAIGN=1:
-#   * every per-product metric (spend, clicks) is read from the Testing campaign ONLY - the Winners / Last Chance ids
-#     are ignored even when set (no reads, no routing to them);
+#   * winners are NOT moved to a Winners campaign: they stay in Testing (the Testing listing filter INCLUDES
+#     custom_label_1 = w_campaign) and the Winners campaign id is ignored (never read, never routed to);
 #   * a product's class comes from its SALES, not its tag: >= 1 eligible new-setup sale (sales_by_product, processed at
-#     or after CUTOVER) = winner -> winner rules; 0 sales = test product -> test rules (a w_campaign tag without a sale
-#     gives NO winner treatment and is reported as a mismatch);
-#   * winners STAY in Testing: the routing label (custom_label_1 metafield) is written only when the Testing listing
-#     filter SERVES that value (checked every run, 1 read). If Testing excludes it (or the check fails) the label write
-#     is skipped and only the identifier tags are written, so the engine can never take a product out of Testing;
-#   * Last Chance per LC_MODE (below).
+#     or after CUTOVER) = winner -> the SAME winner rules as before (weak_seller / zombie); 0 sales = test product ->
+#     test rules (a w_campaign tag without a sale gives NO winner treatment and is reported as a mismatch);
+#   * metrics per class: test products and winners from the Testing campaign only, Last Chance products from the Last
+#     Chance campaign only (NS_LC_CAMPAIGN_ID);
+#   * the w_campaign label is written only when the Testing filter SERVES w_campaign (checked every run, 1 read); else
+#     tags only, so a winner can never be taken out of Testing by the engine;
+#   * Last Chance per LC_MODE (default campaign = unchanged: the lc_campaign tag + label move the product from Testing to
+#     the Last Chance campaign, whose filter includes lc_campaign; Testing keeps excluding lc_campaign).
 # Default 0 = LolaLooks behaviour, unchanged.
 SINGLE_CAMPAIGN = _env('SINGLE_CAMPAIGN', '0') == '1'
 # What "demote to Last Chance" means (weak_seller / zombie):
-#   campaign   - lc_campaign tag + label; the LC campaign's listing filter picks it up (LolaLooks; default when not single)
-#   in_testing - same lc_campaign tag + label as an identifier only; the product keeps serving in Testing and the Last
-#                Chance rules run unchanged on its Testing spend (rescue sale -> back to winner; spend since entry >
-#                min(price / 2, LC_CAP) with no sale -> draft). Default in single-campaign mode. OWNER TO CONFIRM.
-#   draft      - no Last Chance stage: weak_seller / zombie draft the product straight away.
-LC_MODE = _env('LC_MODE', 'in_testing' if SINGLE_CAMPAIGN else 'campaign')
+#   campaign   - lc_campaign tag + label -> the Last Chance campaign (DEFAULT, LolaLooks and Everly - owner 2026-12-01)
+#   in_testing - lc_campaign as an identifier only, the product keeps serving in Testing (needs Testing to serve it)
+#   draft      - no Last Chance stage: weak_seller / zombie draft the product straight away
+LC_MODE = _env('LC_MODE', 'campaign')
 if LC_MODE not in ('campaign', 'in_testing', 'draft'):
     raise ValueError(f'NS_LC_MODE={LC_MODE!r} - expected campaign / in_testing / draft')
-if SINGLE_CAMPAIGN and LC_MODE == 'campaign':
-    raise ValueError('NS_SINGLE_CAMPAIGN=1 cannot use NS_LC_MODE=campaign (there is no Last Chance campaign)')
+if SINGLE_CAMPAIGN and LC_MODE == 'campaign' and not LC_CAMPAIGN_ID:
+    raise ValueError('NS_SINGLE_CAMPAIGN=1 with NS_LC_MODE=campaign needs NS_LC_CAMPAIGN_ID')
 
 
 def campaign_ids():
-    """The campaigns whose spend counts: Testing only in single-campaign mode, else Testing + Winners/Last Chance."""
+    """The campaigns whose spend is read: single mode = Testing (+ Last Chance in campaign LC mode), never Winners;
+    else Testing + Winners/Last Chance (LolaLooks)."""
     if SINGLE_CAMPAIGN:
-        return [TESTING_CAMPAIGN_ID]
+        return [c for c in (TESTING_CAMPAIGN_ID, LC_CAMPAIGN_ID if LC_MODE == 'campaign' else '') if c]
     return [c for c in (TESTING_CAMPAIGN_ID, WINNERS_CAMPAIGN_ID, LC_CAMPAIGN_ID) if c]
+
+
+def class_campaigns(cls):
+    """Single mode: which campaigns' spend a product of class testing / winner / last_chance is judged on.
+    None = all of campaign_ids() (LolaLooks: spend summed over the campaigns, unchanged)."""
+    if not SINGLE_CAMPAIGN:
+        return None
+    if cls == 'last_chance' and LC_MODE == 'campaign':
+        return [LC_CAMPAIGN_ID]
+    return [TESTING_CAMPAIGN_ID]
 
 
 def tree_moves_enabled():

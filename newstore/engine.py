@@ -33,6 +33,26 @@ def testing_serves(ads):
     return served, f'Testing AG {C.TESTING_AG_ID} filter serves: ' + ', '.join(f'{k}={v}' for k, v in served.items())
 
 
+def single_mode_warnings(products, served, lc_status, decisions):
+    """Single mode: what in the Google setup would hurt products right now (pure; printed + sent to Telegram)."""
+    out = []
+    n_w = sum(1 for p in products if p.status == 'ACTIVE' and C.WINNER_TAG in p.tags and C.LC_TAG not in p.tags)
+    n_lc = sum(1 for p in products if p.status == 'ACTIVE' and C.LC_TAG in p.tags)
+    n_dem = sum(1 for d in decisions if d.rule in ('weak_seller', 'zombie'))
+    if n_w and served.get(C.WINNER_TAG) is not True:
+        out.append(f'{n_w} active winners carry {C.WINNER_TAG} but the Testing filter does not serve it '
+                   f'({served.get(C.WINNER_TAG)}) - they get NO impressions until Testing includes {C.WINNER_TAG}')
+    if C.LC_MODE == 'campaign':
+        if served.get(C.LC_TAG) is True:
+            out.append(f'Testing also serves {C.LC_TAG}: Last Chance products would be in Testing AND Last Chance')
+        if (n_lc or n_dem) and lc_status != 'ENABLED':
+            out.append(f'Last Chance campaign {C.LC_CAMPAIGN_ID} is {lc_status}: {n_lc} Last Chance products + {n_dem} '
+                       f'demotions this run get NO impressions - enable it before the first demotion')
+    elif C.LC_MODE == 'in_testing' and n_lc and served.get(C.LC_TAG) is not True:
+        out.append(f'{n_lc} products carry {C.LC_TAG} but the Testing filter does not serve it')
+    return out
+
+
 def product_table(products, sales, revenue, spend, decisions, run):
     """One row per active product that has spend, a sale, a decision or a winner/LC tag (dry-run table)."""
     dec = {d.pid: d for d in decisions}
@@ -47,11 +67,17 @@ def product_table(products, sales, revenue, spend, decisions, run):
         if not (s or sp > 0 or d or tagged):
             continue
         rev = revenue.get(p.pid, 0.0)
+        cls = rules.role(p, s)
+        head = ''
+        if cls == 'winner' and p.price > 0:              # rule 3c headroom: price/2 - spend since the winner anchor
+            anchor = rules.winners_anchor(p, s)[0]
+            since = rules.spend_between(spend.get(p.pid, {}), anchor + datetime.timedelta(days=1), run)
+            head = round(p.price / C.WEAK_PRICE_DIV - since, 2)
         rows.append({'pid': p.pid, 'handle': p.handle, 'price': p.price, 'tag': ('lc_campaign' if C.LC_TAG in p.tags else
                      'w_campaign' if C.WINNER_TAG in p.tags else ''), 'sales': len(s), 'last_sale': max(s).isoformat() if s else '',
                      'revenue': round(rev, 2), 'spend': round(sp, 2), 'roas': round(rev / sp, 2) if sp > 0 else None,
-                     'class': rules.role(p, s), 'decision': d.rule if d else 'keep', 'action': d.action if d else '',
-                     'reason': d.reason if d else ''})
+                     'class': cls, 'spend_since_anchor_headroom_to_lc': head,
+                     'decision': d.rule if d else 'keep', 'action': d.action if d else '', 'reason': d.reason if d else ''})
     order = {'winner': 0, 'last_chance': 1, 'testing': 2}
     rows.sort(key=lambda r: (order[r['class']], r['decision'] == 'keep', -r['spend']))
     return rows
@@ -64,8 +90,9 @@ def run(run_date=None, live=False, json_out=None, fx_raw=None, table_out=None):
     print(f"== new-store engine == {run_date} | store {C.SHOPIFY_STORE} | Ads {C.GOOGLE_CUSTOMER_ID} | "
           f"{'LIVE' if live else 'DRY RUN (nothing written)'} | every {C.SCHEDULE_MINUTES} min")
     if C.SINGLE_CAMPAIGN:
-        print(f"   SINGLE-CAMPAIGN mode: metrics from Testing {C.campaign_ids()} only (Winners/LC ids ignored) | winner = "
-              f">= 1 eligible sale since {C.CUTOVER} | winners stay in Testing | Last Chance mode: {C.LC_MODE}")
+        print(f"   SINGLE-TESTING mode: winners stay in Testing (Winners campaign ignored) | winner = >= 1 eligible sale since "
+              f"{C.CUTOVER} | metrics: test+winner = Testing {C.TESTING_CAMPAIGN_ID}, Last Chance = "
+              f"{C.class_campaigns('last_chance')} | LC mode: {C.LC_MODE}")
     else:
         print(f"   campaigns counted: {C.campaign_ids()} | routing: tag + custom_label_1 metafield -> feed label -> "
               f"Winners/Last Chance listing filters (no listing-tree item moves)")
@@ -76,7 +103,16 @@ def run(run_date=None, live=False, json_out=None, fx_raw=None, table_out=None):
     spend, clicks, sinfo = data.fetch_spend(ads, run_date, fx_raw)
     print(f"   spend: {sinfo['rows']} product-day rows, USD {sinfo['usd_total']:.2f} total, "
           f"1 USD = {C.STORE_CURRENCY} {sinfo['fx_latest']:.4f} ({'ECB' if C.STORE_CURRENCY != C.ACCOUNT_CURRENCY else 'same currency'}) | Google Ads ops this run: {ads.run_ops}")
+    by_campaign = sinfo.pop('by_campaign', None)
+    print(f"   spend by campaign (USD): {sinfo['usd_by_campaign']}")
     served, tree_note = (testing_serves(ads) if C.SINGLE_CAMPAIGN else ({}, ''))
+    lc_status = None
+    if C.SINGLE_CAMPAIGN and C.LC_MODE == 'campaign':
+        try:
+            lc_status = data.campaign_status(ads, C.LC_CAMPAIGN_ID)
+        except Exception as ex:                  # noqa: BLE001
+            lc_status = f'UNKNOWN ({type(ex).__name__})'
+        tree_note += f' | Last Chance campaign {C.LC_CAMPAIGN_ID}: {lc_status}'
     if tree_note:
         print('   ' + tree_note)
     shop = data.Shop(cred)
@@ -99,24 +135,21 @@ def run(run_date=None, live=False, json_out=None, fx_raw=None, table_out=None):
     print(f"   roles: {roles}")
     mism, warnings = {}, []
     if C.SINGLE_CAMPAIGN:
+        spend, clicks = data.compose_by_class(products, sales, by_campaign or {}, run_date, rules.role)
         mism = rules.label_mismatches(products, sales, run_date)
         print(f"   w_campaign tag vs sales: {len(mism['tag_without_sale'])} tagged without a sale (judged as TEST products), "
               f"{len(mism['sale_without_tag'])} sold without the tag (first_sale tags them)")
-        n_w = sum(1 for p in products if C.WINNER_TAG in p.tags)
-        n_lc = sum(1 for p in products if C.LC_TAG in p.tags)
-        for lab, n in ((C.WINNER_TAG, n_w), (C.LC_TAG, n_lc)):
-            if served.get(lab) is not True and n:
-                warnings.append(f'{n} active products carry {lab} but the Testing filter does not serve it ({served.get(lab)}) '
-                                f'- they get NO impressions until the Testing listing filter includes {lab}')
-        for w in warnings:
-            print('   !! ' + w)
 
     decisions = rules.evaluate(products, sales, spend, clicks, run_date)
+    if C.SINGLE_CAMPAIGN:
+        warnings = single_mode_warnings(products, served, lc_status, decisions)
+        for w in warnings:
+            print('   !! ' + w)
     allowed, blocked = rules.apply_caps(decisions)
     by_pid = {p.pid: p for p in products}
     report = {'run_date': run_date.isoformat(), 'live': live, 'store': C.SHOPIFY_STORE, 'account': C.GOOGLE_CUSTOMER_ID,
               'campaigns': C.campaign_ids(), 'spend': sinfo, 'roles': roles, 'google_ops_this_run': ads.run_ops,
-              'single_campaign': C.SINGLE_CAMPAIGN, 'lc_mode': C.LC_MODE, 'testing_serves': served,
+              'single_campaign': C.SINGLE_CAMPAIGN, 'lc_mode': C.LC_MODE, 'testing_serves': served, 'lc_status': lc_status,
               'label_mismatches': mism, 'warnings': warnings, 'rules': {}}
     for r in rules.RULES:
         ds = [d for d in decisions if d.rule == r]

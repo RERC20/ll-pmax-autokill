@@ -37,8 +37,8 @@ def summary(report):
              f"Roles: {report.get('roles')}"]
     if report.get('single_campaign'):
         mm = report.get('label_mismatches') or {}
-        lines.append(f"One campaign (Testing only), LC mode {report.get('lc_mode')} | Testing serves {report.get('testing_serves')} | "
-                     f"tag without sale: {len(mm.get('tag_without_sale', []))}")
+        lines.append(f"Winners in Testing, LC mode {report.get('lc_mode')} (LC campaign {report.get('lc_status')}) | "
+                     f"Testing serves {report.get('testing_serves')} | tag without sale: {len(mm.get('tag_without_sale', []))}")
     for w in report.get('warnings') or []:
         lines.append('!! ' + w)
     total = 0

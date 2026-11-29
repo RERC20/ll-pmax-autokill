@@ -62,6 +62,35 @@ def align_to_uk(rows, hourly, fx):
     return ({k: dict(v) for k, v in spend.items()}, {k: dict(v) for k, v in clicks.items()})
 
 
+def align_by_campaign(rows, hourly, fx):
+    """align_to_uk per campaign: {campaign_id: (spend, clicks)} with the same {pid: {uk_date: value}} shape."""
+    out = {}
+    for cid in sorted({r[1] for r in rows}):
+        out[cid] = align_to_uk([r for r in rows if r[1] == cid], hourly, fx)
+    return out
+
+
+def compose_by_class(products, sales, by_campaign, run, role_of):
+    """Single mode: each product's spend / clicks from the campaigns of ITS class only (config.class_campaigns):
+    test products and winners = Testing, Last Chance products = the Last Chance campaign.
+    role_of(product, sales_list) -> class. Returns (spend, clicks) as {pid: {uk_date: value}}."""
+    spend, clicks = {}, {}
+    for p in products:
+        s = [d for d in sales.get(p.pid, ()) if d <= run]
+        sp, ck = collections.defaultdict(float), collections.defaultdict(float)
+        for cid in C.class_campaigns(role_of(p, s)) or ():
+            csp, cck = by_campaign.get(str(cid), ({}, {}))
+            for d, v in csp.get(p.pid, {}).items():
+                sp[d] += v
+            for d, v in cck.get(p.pid, {}).items():
+                ck[d] += v
+        if sp:
+            spend[p.pid] = dict(sp)
+        if ck:
+            clicks[p.pid] = dict(ck)
+    return spend, clicks
+
+
 def label_served(nodes, value, index='INDEX1'):
     """Would a product whose custom label <index> = `value` be INCLUDED by this asset group listing filter?
     nodes: [{'id', 'parent', 'type', 'index', 'value'}] (value None = "everything else" of that dimension).
@@ -86,6 +115,12 @@ def label_served(nodes, value, index='INDEX1'):
     other = [k for k in kids if k.get('value') is None]
     pick = exact[0] if exact else (other[0] if other else None)
     return None if pick is None else pick['type'] == 'UNIT_INCLUDED'
+
+
+def campaign_status(ads, cid):
+    """ENABLED / PAUSED / ... of one campaign (1 searchStream op). Read only."""
+    r = ads.stream(f'SELECT campaign.status FROM campaign WHERE campaign.id = {int(cid)}')
+    return r[0]['campaign']['status'] if r else 'NOT_FOUND'
 
 
 def fetch_testing_tree(ads):
@@ -270,8 +305,11 @@ def fetch_spend(ads, run, fx_raw=None):
         fx_raw = {d0: 1.0} if C.STORE_CURRENCY == C.ACCOUNT_CURRENCY else ecb_usd_gbp(d0, d1)
     fx = fill_rates(fx_raw, d0, d1)
     spend, clicks = align_to_uk(rows, hourly, fx)
-    return spend, clicks, {'rows': len(rows), 'usd_total': round(sum(r[3] for r in rows), 2),
-                           'fx_latest': fx[min(run, d1)], 'fx_days': len(fx)}
+    info = {'rows': len(rows), 'usd_total': round(sum(r[3] for r in rows), 2), 'fx_latest': fx[min(run, d1)],
+            'fx_days': len(fx), 'usd_by_campaign': {c: round(sum(r[3] for r in rows if r[1] == c), 2) for c in C.campaign_ids()}}
+    if C.SINGLE_CAMPAIGN:
+        info['by_campaign'] = align_by_campaign(rows, hourly, fx)     # engine picks each product's class campaigns
+    return spend, clicks, info
 
 
 def ecb_usd_gbp(d0, d1):

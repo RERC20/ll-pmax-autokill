@@ -1,6 +1,8 @@
-# Everly SINGLE-CAMPAIGN mode (NS_SINGLE_CAMPAIGN=1, owner 2026-11-30): winners stay in Testing, winner rules only for
-# products with >= 1 eligible sale, test rules only for products without one, metrics from Testing only, the routing
-# label is never written when the Testing listing filter would exclude it. LolaLooks (flag off) is checked unchanged.
+# Everly SINGLE-TESTING mode (NS_SINGLE_CAMPAIGN=1, owner 2026-11-30 + 2026-12-01 01:23 Dubai): winners stay in Testing
+# (Winners campaign ignored), the SAME winner rules apply only to products with >= 1 eligible sale, test rules only to
+# products without one; Last Chance stays a separate campaign (NS_LC_MODE=campaign): weak_seller / zombie move the
+# product there via the lc_campaign tag + label. Metrics: test + winner from Testing, Last Chance from the LC campaign.
+# The w_campaign label is never written while the Testing filter excludes it. LolaLooks (flag off) checked unchanged.
 # No network.   python -m pytest tests/test_newstore_single_campaign.py -q
 import datetime
 import importlib
@@ -89,16 +91,23 @@ class Base(unittest.TestCase):
 
 # =============================================================== settings / single-campaign reads
 class Settings(Base):
-    def test_testing_only_even_with_winner_lc_ids_set(self):
+    def test_testing_and_lc_read_winners_ignored(self):
         self.assertTrue(self.C.SINGLE_CAMPAIGN)
-        self.assertEqual(self.C.campaign_ids(), ['24512817508'])
+        self.assertEqual(self.C.campaign_ids(), ['24512817508', '24553162277'])
 
-    def test_lc_mode_defaults_to_in_testing(self):
-        self.assertEqual(self.C.LC_MODE, 'in_testing')
+    def test_class_campaigns(self):
+        self.assertEqual(self.C.class_campaigns('testing'), ['24512817508'])
+        self.assertEqual(self.C.class_campaigns('winner'), ['24512817508'])
+        self.assertEqual(self.C.class_campaigns('last_chance'), ['24553162277'])
 
-    def test_single_with_lc_campaign_mode_refused(self):
+    def test_lc_mode_defaults_to_campaign(self):
+        self.assertEqual(self.C.LC_MODE, 'campaign')
+        self.assertEqual(self.rules.ACTION['weak_seller'], 'to_last_chance')
+        self.assertEqual(self.rules.ACTION['zombie'], 'to_last_chance')
+
+    def test_campaign_lc_mode_needs_lc_id(self):
         with self.assertRaises(ValueError):
-            load({**EVERLY, 'NS_LC_MODE': 'campaign'})
+            load({**EVERLY, 'NS_LC_CAMPAIGN_ID': ''})
 
     def test_unknown_lc_mode_refused(self):
         with self.assertRaises(ValueError):
@@ -117,9 +126,8 @@ class Settings(Base):
         self.data.fetch_spend(FakeAds(), RUN, fx_raw={D(2026, 11, 19): 1.0})
         self.assertEqual(len(qs), 2)
         for q in qs:
-            self.assertIn('campaign.id IN (24512817508)', q)
-            self.assertNotIn('24553157915', q)
-            self.assertNotIn('24553162277', q)
+            self.assertIn('campaign.id IN (24512817508, 24553162277)', q)
+            self.assertNotIn('24553157915', q)                         # Winners never read
 
     def test_spend_rows_from_other_campaigns_never_requested_testing_spend_counted(self):
         class FakeAds:
@@ -131,6 +139,74 @@ class Settings(Base):
         sp, ck, info = self.data.fetch_spend(FakeAds(), RUN, fx_raw={D(2026, 11, 19): 1.0})
         self.assertAlmostEqual(sum(sp['42'].values()), 3.0)
         self.assertEqual(info['fx_latest'], 1.0)
+        self.assertIn('24512817508', info['by_campaign'])
+        self.assertEqual(info['usd_by_campaign'], {'24512817508': 3.0, '24553162277': 0})
+
+
+class MetricsByClass(Base):
+    """Test products + winners judged on Testing spend only; Last Chance products on LC-campaign spend only."""
+    T, L, W = '24512817508', '24553162277', '24553157915'
+
+    def by_campaign(self, rows):
+        return self.data.align_by_campaign(rows, {}, {D(2026, 12, d): 1.0 for d in range(1, 22)})
+
+    def test_compose(self):
+        day = D(2026, 12, 19)
+        rows = [('1', self.T, day, 5.0, 3), ('1', self.L, day, 7.0, 1),       # winner (sold) - Testing only
+                ('2', self.T, day, 4.0, 2), ('2', self.L, day, 9.0, 4),       # Last Chance product - LC only
+                ('3', self.T, day, 2.0, 1), ('3', self.W, day, 50.0, 9)]      # test product; a Winners row is ignored
+        ps = [self.P({'w_campaign'}, pid='1'), self.P({'lc_campaign', 'lc:2026-12-10'}, pid='2'), self.P(pid='3')]
+        sp, ck = self.data.compose_by_class(ps, {'1': [ago(3)], '2': [D(2026, 11, 20)]}, self.by_campaign(rows), RUN,
+                                            self.rules.role)
+        self.assertAlmostEqual(sum(sp['1'].values()), 5.0)
+        self.assertAlmostEqual(sum(sp['2'].values()), 9.0)
+        self.assertAlmostEqual(sum(sp['3'].values()), 2.0)
+        self.assertAlmostEqual(sum(ck['2'].values()), 4.0)
+
+    def test_lc_draft_counts_lc_campaign_spend_only(self):
+        day = D(2026, 12, 15)
+        p = self.P({'lc_campaign', 'lc:2026-12-10'}, price=60, pid='2')
+        sales = {'2': [D(2026, 11, 20)]}
+        rows = [('2', self.T, day, 30.0, 0), ('2', self.L, day, 20.0, 0)]     # 20 <= cap 26 -> kept
+        sp, ck = self.data.compose_by_class([p], sales, self.by_campaign(rows), RUN, self.rules.role)
+        self.assertEqual(self.rules.evaluate([p], sales, sp, ck, RUN), [])
+        rows = [('2', self.L, day, 26.5, 0)]
+        sp, ck = self.data.compose_by_class([p], sales, self.by_campaign(rows), RUN, self.rules.role)
+        self.assertEqual(self.rules.evaluate([p], sales, sp, ck, RUN)[0].rule, 'lc_draft')
+
+    def test_winner_weak_seller_on_testing_spend(self):
+        p = self.P({'w_campaign'}, price=55, pid='1')
+        sales = {'1': [ago(8)]}
+        rows = [('1', self.L, ago(2), 40.0, 0)]                                # LC spend never counts for a winner
+        sp, ck = self.data.compose_by_class([p], sales, self.by_campaign(rows), RUN, self.rules.role)
+        self.assertEqual(self.rules.evaluate([p], sales, sp, ck, RUN), [])
+        rows = [('1', self.T, ago(2), 27.5, 0)]
+        sp, ck = self.data.compose_by_class([p], sales, self.by_campaign(rows), RUN, self.rules.role)
+        self.assertEqual(self.rules.evaluate([p], sales, sp, ck, RUN)[0].rule, 'weak_seller')
+
+
+class Warnings(Base):
+    def w(self, served, lc_status, products=None, decisions=()):
+        return self.engine.single_mode_warnings(products or [], served, lc_status, list(decisions))
+
+    def test_winners_not_served(self):
+        out = self.w({'w_campaign': False, 'lc_campaign': False}, 'ENABLED', [self.P({'w_campaign'})])
+        self.assertTrue(any('NO impressions until Testing includes w_campaign' in x for x in out))
+
+    def test_all_good(self):
+        self.assertEqual(self.w({'w_campaign': True, 'lc_campaign': False}, 'ENABLED', [self.P({'w_campaign'})]), [])
+
+    def test_lc_paused_with_demotion(self):
+        d = self.rules.Decision('weak_seller', '1', 'h1', 'x', {})
+        out = self.w({'w_campaign': True, 'lc_campaign': False}, 'PAUSED', [self.P({'w_campaign'})], [d])
+        self.assertTrue(any('PAUSED' in x and 'enable it before the first demotion' in x for x in out))
+
+    def test_lc_paused_no_lc_products_no_warning(self):
+        self.assertEqual(self.w({'w_campaign': True, 'lc_campaign': False}, 'PAUSED', [self.P({'w_campaign'})]), [])
+
+    def test_testing_serving_lc_is_flagged(self):
+        out = self.w({'w_campaign': True, 'lc_campaign': True}, 'ENABLED')
+        self.assertTrue(any('Testing AND Last Chance' in x for x in out))
 
 
 class LolaUnchanged(Base):
@@ -198,7 +274,7 @@ class WinnerByRealSale(Base):
         p = self.P({'w_campaign'}, price=55)
         d = self.ev(p, sales=[ago(8)], spend=flat(27.5, ago(6), RUN))
         self.assertEqual(d.rule, 'weak_seller')
-        self.assertEqual(d.action, 'mark_last_chance_stay_in_testing')
+        self.assertEqual(d.action, 'to_last_chance')
 
     def test_winner_under_half_price_kept(self):
         p = self.P({'w_campaign'}, price=55)
@@ -226,12 +302,15 @@ class WinnerByRealSale(Base):
         self.assertEqual(mm, {'tag_without_sale': ['1'], 'sale_without_tag': ['2']})
 
 
-class LastChanceInTesting(Base):
+class LastChanceCampaign(Base):
     L = {'lc_campaign', 'lc:2026-12-10'}
 
     def test_lc_rescue(self):
         d = self.ev(self.P(self.L), sales=[D(2026, 11, 20), D(2026, 12, 12)])
-        self.assertEqual((d.rule, d.action), ('lc_return', 'mark_winner_stay_in_testing'))
+        self.assertEqual((d.rule, d.action), ('lc_return', 'back_to_winner_in_testing'))
+
+    def test_lc_role_by_tag(self):
+        self.assertEqual(self.rules.role(self.P(self.L), [D(2026, 11, 20)]), 'last_chance')
 
     def test_lc_draft_on_testing_spend(self):
         d = self.ev(self.P(self.L, price=60), sales=[D(2026, 11, 20)], spend=flat(26.01, D(2026, 12, 11), RUN))
@@ -239,6 +318,19 @@ class LastChanceInTesting(Base):
 
     def test_lc_cap_exact_kept(self):
         self.assertIsNone(self.ev(self.P(self.L, price=60), sales=[D(2026, 11, 20)], spend=flat(26, D(2026, 12, 11), RUN)))
+
+
+class InTestingMode(Base):
+    ENV = {**EVERLY, 'NS_LC_MODE': 'in_testing'}
+
+    def test_lc_label_needs_testing_to_serve_it(self):
+        self.assertEqual(self.C.campaign_ids(), ['24512817508'])
+        self.assertEqual(self.C.class_campaigns('last_chance'), ['24512817508'])
+        shop = FakeShop()
+        d = self.rules.Decision('weak_seller', '9', 'h9', 'x', {})
+        self.actions.apply(shop, d, self.P({'w_campaign'}, pid='9'), RUN, served={'lc_campaign': False})
+        self.assertEqual(shop.labels(), [])
+        self.assertEqual(self.rules.ACTION['weak_seller'], 'mark_last_chance_stay_in_testing')
 
 
 class DraftMode(Base):
@@ -353,14 +445,28 @@ class NoMove(Base):
                            served={'w_campaign': True, 'lc_campaign': True})
         self.assertEqual(shop.labels(), ['w_campaign'])
 
-    def test_demote_in_testing_never_excluding_label(self):
+    def test_demote_moves_to_lc_campaign(self):
+        # campaign LC mode: lc_campaign label IS written (that is the move to Last Chance) although Testing excludes it
         shop = FakeShop()
         self.actions.apply(shop, self.dec('weak_seller'), self.P({'w_campaign', 'w_since:2026-12-01'}, pid='9'), RUN,
                            served={'w_campaign': True, 'lc_campaign': False})
-        self.assertEqual(shop.labels(), [])
-        added = [v.get('add') for _, v in shop.calls if 'add' in v][0]
-        self.assertIn('lc_campaign', added)
+        self.assertEqual(shop.labels(), ['lc_campaign'])
+        tagcall = [v for _, v in shop.calls if 'add' in v][0]
+        self.assertIn('lc_campaign', tagcall['add'])
+        self.assertIn('w_campaign', tagcall['rm'])
         self.assertFalse(any('DRAFT' in q for q, _ in shop.calls))   # demote is not a kill
+        self.assertIn('Last Chance campaign 24553162277', self.actions.label_note('lc_campaign', {}))
+
+    def test_zombie_moves_to_lc_campaign(self):
+        shop = FakeShop()
+        self.actions.apply(shop, self.dec('zombie'), self.P({'w_campaign'}, pid='9'), RUN, served={})
+        self.assertEqual(shop.labels(), ['lc_campaign'])
+
+    def test_lc_return_tree_excludes_tags_only(self):
+        shop = FakeShop()
+        p = self.P({'lc_campaign', 'lc:2026-12-10'}, pid='9')
+        self.actions.apply(shop, self.dec('lc_return', rescue_sale='2026-12-12'), p, RUN, served={'w_campaign': False})
+        self.assertEqual(shop.labels(), [])
 
     def test_lc_return_label_only_if_served(self):
         shop = FakeShop()
@@ -461,10 +567,10 @@ class EngineReport(Base):
 
     def test_telegram_shows_single_mode_and_warning(self):
         txt = self.notify.summary({'run_date': '2026-11-30', 'live': False, 'spend': {}, 'roles': {}, 'rules': {},
-                                   'single_campaign': True, 'lc_mode': 'in_testing',
+                                   'single_campaign': True, 'lc_mode': 'campaign', 'lc_status': 'PAUSED',
                                    'testing_serves': {'w_campaign': False}, 'label_mismatches': {'tag_without_sale': []},
                                    'warnings': ['31 active products carry w_campaign ...']})
-        self.assertIn('One campaign', txt)
+        self.assertIn('Winners in Testing, LC mode campaign (LC campaign PAUSED)', txt)
         self.assertIn('!! 31 active', txt)
 
 
