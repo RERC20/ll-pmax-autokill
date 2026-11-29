@@ -83,9 +83,10 @@ def spend_between(daily, d0, d1):
 
 
 def role(p, sales=None):
-    """last_chance / winner / testing. Single-campaign mode: winner = >= 1 eligible new-setup sale (the tag is only an
-    identifier - a w_campaign tag without a sale is a TEST product). Otherwise by tag (LolaLooks, unchanged)."""
-    if C.LC_TAG in p.tags:
+    """last_chance / winner / testing. Single mode: classes need >= 1 eligible new-setup sale - a w_campaign OR
+    lc_campaign tag without a sale is a TEST product (test rules); lc_campaign + a sale = Last Chance; a sale = winner.
+    Otherwise by tag (LolaLooks, unchanged)."""
+    if C.LC_TAG in p.tags and (sales or not C.SINGLE_CAMPAIGN):
         return 'last_chance'
     if C.SINGLE_CAMPAIGN:
         return 'winner' if sales else 'testing'
@@ -96,12 +97,17 @@ def role(p, sales=None):
 
 def label_mismatches(products, sales, run):
     """Single-campaign mode: active products whose w_campaign tag disagrees with their sales.
-    -> {'tag_without_sale': [pid], 'sale_without_tag': [pid]} (the second is fixed by first_sale in the same run)."""
-    out = {'tag_without_sale': [], 'sale_without_tag': []}
+    -> {'tag_without_sale': [pid], 'sale_without_tag': [pid], 'lc_tag_without_sale': [pid]} (sale_without_tag is fixed by
+    first_sale in the same run; both *_without_sale lists are judged by the TEST rules)."""
+    out = {'tag_without_sale': [], 'sale_without_tag': [], 'lc_tag_without_sale': []}
     for p in products:
-        if p.status != 'ACTIVE' or C.LC_TAG in p.tags:
+        if p.status != 'ACTIVE':
             continue
         s = [d for d in sales.get(p.pid, ()) if d <= run]
+        if C.LC_TAG in p.tags:
+            if not s:
+                out['lc_tag_without_sale'].append(p.pid)
+            continue
         if C.WINNER_TAG in p.tags and not s:
             out['tag_without_sale'].append(p.pid)
         elif s and C.WINNER_TAG not in p.tags:
@@ -200,6 +206,18 @@ def evaluate(products, sales, spend, clicks, run):
         if d:
             out.append(d)
     return out
+
+
+DEMOTIONS = ('weak_seller', 'zombie')
+
+
+def hold_demotions(decisions, lc_status):
+    """Single mode + Last Chance campaign mode: a demotion moves the product into the LC campaign, so if that campaign is
+    not ENABLED (or its status could not be read) NO demotion is written this run - the winner stays in Testing and is
+    re-judged next run. Returns (to_write, held)."""
+    if not (C.SINGLE_CAMPAIGN and C.LC_MODE == 'campaign') or lc_status == 'ENABLED':
+        return list(decisions), []
+    return ([d for d in decisions if d.rule not in DEMOTIONS], [d for d in decisions if d.rule in DEMOTIONS])
 
 
 def apply_caps(decisions, caps=None):

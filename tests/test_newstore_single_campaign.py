@@ -199,7 +199,7 @@ class Warnings(Base):
     def test_lc_paused_with_demotion(self):
         d = self.rules.Decision('weak_seller', '1', 'h1', 'x', {})
         out = self.w({'w_campaign': True, 'lc_campaign': False}, 'PAUSED', [self.P({'w_campaign'})], [d])
-        self.assertTrue(any('PAUSED' in x and 'enable it before the first demotion' in x for x in out))
+        self.assertTrue(any('PAUSED' in x and 'enable the Last Chance campaign' in x for x in out))
 
     def test_lc_paused_no_lc_products_no_warning(self):
         self.assertEqual(self.w({'w_campaign': True, 'lc_campaign': False}, 'PAUSED', [self.P({'w_campaign'})]), [])
@@ -211,6 +211,13 @@ class Warnings(Base):
 
 class LolaUnchanged(Base):
     ENV = {}            # no NS_ vars = LolaLooks defaults
+
+    def test_lc_tag_without_sale_still_last_chance(self):
+        self.assertEqual(self.rules.role(self.P({'lc_campaign'}), []), 'last_chance')
+
+    def test_no_hold_on_lola(self):
+        d = self.rules.Decision('weak_seller', '1', 'h', 'x', {})
+        self.assertEqual(self.rules.hold_demotions([d], None), ([d], []))
 
     def test_flag_off_campaign_mode(self):
         self.assertFalse(self.C.SINGLE_CAMPAIGN)
@@ -299,7 +306,7 @@ class WinnerByRealSale(Base):
         ps = [self.P({'w_campaign'}, pid='1'), self.P(pid='2'), self.P({'w_campaign'}, pid='3'),
               self.P({'lc_campaign'}, pid='4'), self.P(pid='5', status='DRAFT')]
         mm = self.rules.label_mismatches(ps, {'2': [ago(1)], '3': [ago(1)], '5': [ago(1)]}, RUN)
-        self.assertEqual(mm, {'tag_without_sale': ['1'], 'sale_without_tag': ['2']})
+        self.assertEqual(mm, {'tag_without_sale': ['1'], 'sale_without_tag': ['2'], 'lc_tag_without_sale': ['4']})
 
 
 class LastChanceCampaign(Base):
@@ -312,12 +319,76 @@ class LastChanceCampaign(Base):
     def test_lc_role_by_tag(self):
         self.assertEqual(self.rules.role(self.P(self.L), [D(2026, 11, 20)]), 'last_chance')
 
+    def test_lc_tag_without_sale_is_test_product(self):
+        p = self.P(self.L, price=60)
+        self.assertEqual(self.rules.role(p, []), 'testing')
+        self.assertEqual(self.rules.role(p, None), 'testing')
+        # LC rule would allow $26; test rule drafts at min(60/7, 6.5) = 6.50
+        self.assertEqual(self.ev(p, spend=flat(7, ago(5), RUN)).rule, 'never_sold')
+        self.assertEqual(self.ev(p, clicks={ago(1): 25}).rule, 'never_sold')
+        self.assertIsNone(self.ev(p, spend=flat(6, ago(5), RUN)))
+
+    def test_lc_tag_without_sale_never_lc_rules(self):
+        p = self.P(self.L, price=60)
+        d = self.ev(p, spend=flat(30, D(2026, 12, 11), RUN))
+        self.assertNotIn(d.rule, ('lc_draft', 'lc_return'))
+
+    def test_lc_tag_sale_after_run_day_ignored(self):
+        d = self.ev(self.P(self.L, price=60), sales=[RUN + datetime.timedelta(days=1)], spend=flat(7, ago(5), RUN))
+        self.assertEqual(d.rule, 'never_sold')
+
+    def test_lc_tag_without_sale_uses_testing_spend(self):
+        T, L = '24512817508', '24553162277'
+        p = self.P(self.L, pid='2')
+        rows = [('2', T, ago(1), 2.0, 0), ('2', L, ago(1), 9.0, 0)]
+        bc = self.data.align_by_campaign(rows, {}, {ago(1): 1.0})
+        sp, _ = self.data.compose_by_class([p], {}, bc, RUN, self.rules.role)
+        self.assertAlmostEqual(sum(sp['2'].values()), 2.0)
+
+    def test_lc_tag_mismatch_reported(self):
+        mm = self.rules.label_mismatches([self.P(self.L, pid='7'), self.P(self.L, pid='8')], {'8': [ago(3)]}, RUN)
+        self.assertEqual(mm['lc_tag_without_sale'], ['7'])
+
     def test_lc_draft_on_testing_spend(self):
         d = self.ev(self.P(self.L, price=60), sales=[D(2026, 11, 20)], spend=flat(26.01, D(2026, 12, 11), RUN))
         self.assertEqual(d.rule, 'lc_draft')
 
     def test_lc_cap_exact_kept(self):
         self.assertIsNone(self.ev(self.P(self.L, price=60), sales=[D(2026, 11, 20)], spend=flat(26, D(2026, 12, 11), RUN)))
+
+
+class HoldDemotions(Base):
+    def decs(self):
+        R = self.rules.Decision
+        return [R('weak_seller', '1', 'h1', 'x', {}), R('zombie', '2', 'h2', 'x', {}), R('never_sold', '3', 'h3', 'x', {}),
+                R('first_sale', '4', 'h4', 'x', {}), R('lc_draft', '5', 'h5', 'x', {}), R('lc_return', '6', 'h6', 'x', {})]
+
+    def test_enabled_writes_all(self):
+        ok, held = self.rules.hold_demotions(self.decs(), 'ENABLED')
+        self.assertEqual((len(ok), held), (6, []))
+
+    def test_paused_holds_demotions_only(self):
+        for status in ('PAUSED', 'REMOVED', 'NOT_FOUND', 'UNKNOWN (RuntimeError)', None, ''):
+            ok, held = self.rules.hold_demotions(self.decs(), status)
+            self.assertEqual(sorted(d.rule for d in held), ['weak_seller', 'zombie'], status)
+            self.assertEqual(sorted(d.rule for d in ok), ['first_sale', 'lc_draft', 'lc_return', 'never_sold'], status)
+
+    def test_engine_status_read_failure_holds(self):
+        # engine sets lc_status to 'UNKNOWN (...)' when the read raises -> not ENABLED -> held
+        ok, held = self.rules.hold_demotions(self.decs()[:1], 'UNKNOWN (ConnectionError)')
+        self.assertEqual((ok, len(held)), ([], 1))
+
+    def test_warning_says_held(self):
+        d = self.rules.Decision('weak_seller', '1', 'h1', 'x', {})
+        out = self.engine.single_mode_warnings([self.P({'w_campaign'})], {'w_campaign': True, 'lc_campaign': False}, 'PAUSED', [d])
+        self.assertTrue(any('1 demotions HELD' in x for x in out))
+
+    def test_telegram_lists_held(self):
+        txt = self.notify.summary({'run_date': '2026-12-02', 'live': True, 'spend': {}, 'roles': {}, 'rules': {},
+                                   'single_campaign': True, 'lc_mode': 'campaign', 'lc_status': 'PAUSED',
+                                   'testing_serves': {}, 'label_mismatches': {}, 'warnings': [],
+                                   'held_demotions': [{'handle': 'dana-quilted', 'pid': '1', 'rule': 'weak_seller', 'reason': 'x'}]})
+        self.assertIn('1 demotion(s) HELD (Last Chance campaign PAUSED): dana-quilted', txt)
 
 
 class InTestingMode(Base):

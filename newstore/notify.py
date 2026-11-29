@@ -41,6 +41,10 @@ def summary(report):
                      f"Testing serves {report.get('testing_serves')} | tag without sale: {len(mm.get('tag_without_sale', []))}")
     for w in report.get('warnings') or []:
         lines.append('!! ' + w)
+    held = report.get('held_demotions') or []
+    if held:
+        lines.append(f"!! {len(held)} demotion(s) HELD (Last Chance campaign {report.get('lc_status')}): "
+                     + ', '.join(h['handle'][:40] for h in held[:EXAMPLES]))
     total = 0
     for rule, r in (report.get('rules') or {}).items():
         total += r['count']

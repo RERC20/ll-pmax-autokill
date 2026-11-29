@@ -46,8 +46,8 @@ def single_mode_warnings(products, served, lc_status, decisions):
         if served.get(C.LC_TAG) is True:
             out.append(f'Testing also serves {C.LC_TAG}: Last Chance products would be in Testing AND Last Chance')
         if (n_lc or n_dem) and lc_status != 'ENABLED':
-            out.append(f'Last Chance campaign {C.LC_CAMPAIGN_ID} is {lc_status}: {n_lc} Last Chance products + {n_dem} '
-                       f'demotions this run get NO impressions - enable it before the first demotion')
+            out.append(f'Last Chance campaign {C.LC_CAMPAIGN_ID} is {lc_status}: {n_lc} Last Chance products get NO '
+                       f'impressions; {n_dem} demotions HELD this run (not written) - enable the Last Chance campaign')
     elif C.LC_MODE == 'in_testing' and n_lc and served.get(C.LC_TAG) is not True:
         out.append(f'{n_lc} products carry {C.LC_TAG} but the Testing filter does not serve it')
     return out
@@ -146,11 +146,17 @@ def run(run_date=None, live=False, json_out=None, fx_raw=None, table_out=None):
         for w in warnings:
             print('   !! ' + w)
     allowed, blocked = rules.apply_caps(decisions)
+    allowed, held = rules.hold_demotions(allowed, lc_status)
+    if held:
+        print(f"   !! {len(held)} demotion(s) HELD: Last Chance campaign {C.LC_CAMPAIGN_ID} is {lc_status} - nothing moved: "
+              + ', '.join(d.handle[:40] for d in held[:10]))
     by_pid = {p.pid: p for p in products}
     report = {'run_date': run_date.isoformat(), 'live': live, 'store': C.SHOPIFY_STORE, 'account': C.GOOGLE_CUSTOMER_ID,
               'campaigns': C.campaign_ids(), 'spend': sinfo, 'roles': roles, 'google_ops_this_run': ads.run_ops,
               'single_campaign': C.SINGLE_CAMPAIGN, 'lc_mode': C.LC_MODE, 'testing_serves': served, 'lc_status': lc_status,
-              'label_mismatches': mism, 'warnings': warnings, 'rules': {}}
+              'label_mismatches': mism, 'warnings': warnings,
+              'held_demotions': [{'handle': d.handle, 'pid': d.pid, 'rule': d.rule, 'reason': d.reason} for d in held],
+              'rules': {}}
     for r in rules.RULES:
         ds = [d for d in decisions if d.rule == r]
         report['rules'][r] = {'action': rules.ACTION[r], 'count': len(ds), 'cap': C.CAPS[r],
