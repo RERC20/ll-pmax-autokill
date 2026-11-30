@@ -2,6 +2,7 @@
 # data: store TRUE sales by order createdAt (tst.py rules) and ALL-campaign Google Ads spend per hour.
 #
 #   python -m surf.backtest4 DATASET.json SCHEDULE.json BUDGET_EVENTS.json OUT_DIR [--days 2026-11-17..2026-11-29]
+#   (also writes ruleset_compare*.csv: the old v4 rules vs the safe-morning rules, SURF4_SAFE_MORNING 0 / 1)
 #
 # DATASET: {"pulled_at", "orders": [raw Shopify nodes], "all_usd": {utc_hour: usd}, "testing_usd": {utc_hour: usd},
 #           "usd_gbp": {uk_date: [rate, rate_day, source]}}  (scripts in the v4_build folder pull it read-only)
@@ -111,11 +112,14 @@ def simulate(data, days, sched, path, model, cfg=None, flat=False, spend_curve="
     cfg = cfg or Cfg4()
     marg = marginal_of(model)
     sim_b = cfg.base
+    carry = None                             # safe morning: yesterday's end-of-day "keep" budget (None = no carry)
     log, per_day, hourly = [], [], []
     for day in days:
         rate = data.fx[day.isoformat()]
         hours = list(_hours_of(day, UK))
         ds = new_day_state()
+        ds["carry"] = carry if cfg.safe_morning else None
+        carry = None
         start_budget = sim_b
         cuts = set(check_cutoffs(day, sched))
         pending = []                         # [(apply_from_hour, budget)] in decision order
@@ -182,11 +186,13 @@ def simulate(data, days, sched, path, model, cfg=None, flat=False, spend_curve="
             at = uk_midnight(day + dt.timedelta(days=1)) + dt.timedelta(minutes=50)
             log.append(_row(model, day, s.cutoff, at, dec, fig))
             sim_b = nxt = dec["budget_after"]
+            carry = dec.get("carry")
         per_day.append({"model": f"flat_{model}" if flat else model, "uk_day": day.isoformat(), "partial": partial,
                         "start_budget": start_budget if model != "actual" else budget_at(path, hours[0]),
                         "spend_gbp": round(spend, 2), "sales_gbp": round(sales, 2),
                         "blended": round(sales / spend, 3) if spend > 0 else None, "end_budget": end_b,
-                        "next_day_start": nxt, "raises": ds["raises"], "undos": ds["undos"], "cuts": ds["cuts"],
+                        "next_day_start": nxt, "carry_in": ds.get("carry"), "next_carry": carry,
+                        "raises": ds["raises"], "undos": ds["undos"], "cuts": ds["cuts"],
                         "profit_cogs": round(profit(sales, spend), 2), "cash_profit": round(cash_profit(sales, spend), 2),
                         "usd_gbp": rate})
     return log, per_day, hourly
@@ -244,6 +250,34 @@ def max_budget_of(log, per_day):
     return max([float(d["budget_after"]) for d in log] + [float(r["start_budget"]) for r in per_day] or [0.0])
 
 
+RULESETS = (("old v4", {"safe_morning": 0}), ("safe morning", {}))
+COMPARE_MODELS = ("A", "B", "1.6", "1.3")
+
+
+def compare_rulesets(data, days, sched, path, models=COMPARE_MODELS):
+    """Old v4 rules vs the safe-morning rules on the same data and response model -> (totals rows, per-day rows)."""
+    tot, days_out = [], []
+    for m in models:
+        for label, kw in RULESETS:
+            log, per_day, _ = simulate(data, days, sched, path, m, cfg=Cfg4(**kw))
+            t = totals(per_day)
+            acts = defaultdict(int)
+            for r in log:
+                acts[r["action"]] += 1
+            tot.append(dict(rules=label, model=m, **t, max_budget=max_budget_of(log, per_day),
+                            raises=acts["raise"], restores=acts["restore"], undos=acts["undo"], cuts=acts["cut"],
+                            morning_holds=acts["hold_morning"], gate_holds=acts["hold_gate"]))
+            for r in per_day:
+                steps = [f"{x['data_through_uk'][-5:]} {x['action']} {x['budget_after']:g}" for x in log
+                         if x["uk_day"] == r["uk_day"] and x["kind"] == "check" and
+                         abs(float(x["budget_after"]) - float(x["budget_before"])) >= 0.5]
+                days_out.append(dict(rules=label, model=m, uk_day=r["uk_day"], start_budget=r["start_budget"],
+                                     carry_in=r.get("carry_in"), end_budget=r["end_budget"],
+                                     next_day_start=r["next_day_start"], spend_gbp=r["spend_gbp"],
+                                     sales_gbp=r["sales_gbp"], blended=r["blended"], changes=" | ".join(steps)))
+    return tot, days_out
+
+
 def run(dataset, sched_rows, events, out_dir, d_from, d_to):
     data = Data(dataset)
     sched = parse_schedule(sched_rows)
@@ -288,14 +322,19 @@ def run(dataset, sched_rows, events, out_dir, d_from, d_to):
                              vs_flat_cash=round(t["cash_profit"] - flat_t["cash_profit"], 2),
                              max_budget=max_budget_of(log, per_day)))
     write_csv(os.path.join(out_dir, "cap_scenarios.csv"), scen)
+    cmp_tot, cmp_days = compare_rulesets(data, days, sched, path)
+    write_csv(os.path.join(out_dir, "ruleset_compare.csv"), cmp_tot)
+    write_csv(os.path.join(out_dir, "ruleset_compare_days.csv"), cmp_days)
     summary = {k: v["totals"] for k, v in res.items()}
     summary["aov_gbp"] = round(data.aov, 2)
     summary["excluded_orders"] = data.excluded
     summary["method_checks"] = checks
     summary["cap_scenarios"] = scen
+    summary["ruleset_compare"] = cmp_tot
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
-    res["method_checks"], res["cap_scenarios"] = checks, scen
+    res["method_checks"], res["cap_scenarios"], res["ruleset_compare"] = checks, scen, cmp_tot
+    res["ruleset_compare_days"] = cmp_days
     return res
 
 
@@ -318,6 +357,9 @@ def main(argv=None):
     for r in res["cap_scenarios"]:
         print("SCEN", r["scenario"], r["marginal"], r["spend_gbp"], r["blended"], r["profit_cogs"], r["vs_flat_profit"],
               r["max_budget"])
+    for r in res["ruleset_compare"]:
+        print("RULES", r["rules"], r["model"], r["spend_gbp"], r["sales_gbp"], r["blended"], r["profit_cogs"],
+              r["cash_profit"], r["max_budget"], r["raises"], r["restores"], r["undos"], r["cuts"])
 
 
 if __name__ == "__main__":

@@ -20,7 +20,8 @@ DAYS = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUN
 ROWS = [{"campaignCriterion": {"adSchedule": {"dayOfWeek": d, "startHour": s, "endHour": e}}}
         for d in DAYS for s, e in ((2, 8), (9, 11), (13, 19))]          # = the live Testing schedule (NY time)
 SCHED = parse_schedule(ROWS)
-C = Cfg4()
+C = Cfg4(safe_morning=0)     # the v4 rules before 30 Nov 2026 (still selectable: SURF4_SAFE_MORNING=0)
+N = Cfg4()                   # the defaults = v4 with the safe-morning rules
 
 
 def uk(d, h, m=0, month=11, year=2026):
@@ -86,6 +87,7 @@ class Config(unittest.TestCase):
         self.assertEqual((c.max_budget, c.max_carry_mult, c.fx_min, c.fx_max), (2400.0, 2.0, 0.6, 0.9))
         self.assertEqual((C.max_budget, C.max_carry_mult, C.fx_min, C.fx_max), (0.0, 0.0, 0.5, 1.0))   # off by default
         self.assertEqual(Cfg4.from_env({"SURF4_BASE": ""}), Cfg4())
+        self.assertEqual(Cfg4.from_env({"SURF4_SAFE_MORNING": "0"}), C)
 
     def test_invalid_values_refused(self):
         for k, v in (("SURF4_RAISE_MULT", "1"), ("SURF4_CUT_MULT", "1"), ("SURF4_CUT_MULT", "0"),
@@ -359,7 +361,7 @@ class Check(unittest.TestCase):
         self.assertEqual(decide_check(C, snap(2.6, c=uk(27, 12)), st)[0]["action"], "hold_wait")
 
     def test_wait_configurable(self):
-        c2 = Cfg4(wait_checks=0)
+        c2 = Cfg4(wait_checks=0, safe_morning=0)
         _, st = decide_check(c2, snap(1.5, budget=450.0), dict(new_day_state(), stack=[300.0]))
         self.assertEqual(decide_check(c2, snap(2.6, c=uk(27, 11)), st)[0]["action"], "raise")
 
@@ -545,7 +547,7 @@ class RunV4(unittest.TestCase):
                 mock.patch.object(run, "Shop", lambda env: mock.Mock(gql=None)), \
                 mock.patch.object(run, "on_volume", lambda p: self.volume), \
                 mock.patch.object(run, "telegram", sent), mock.patch.object(run, "log_line", self.logs.append):
-            return run.run_v4(now, cfg or Cfg4(), live, self.store)
+            return run.run_v4(now, cfg or C, live, self.store)
 
     def test_dry_run_raise_logs_all_metrics_and_never_writes(self):
         h, o = day27()                                   # 07-10: $30 x 0.8 = GBP 24 spend, GBP 60 sales -> 2.5
@@ -884,7 +886,7 @@ def manual_ev(t_utc, old, new, client="GOOGLE_ADS_WEB_CLIENT"):
 
 class AuditPure(unittest.TestCase):
     def test_r1_cap_limits_a_raise_and_holds_at_the_cap(self):
-        c = Cfg4(max_budget=1200)
+        c = Cfg4(max_budget=1200, safe_morning=0)
         d, st = decide_check(c, snap(2.5, budget=1013.0), None)
         self.assertEqual((d["action"], d["budget_after"], st["stack"]), ("raise", 1200.0, [1013.0]))
         self.assertIn("capped", d["reason"])
@@ -894,10 +896,10 @@ class AuditPure(unittest.TestCase):
 
     def test_r1_carry_limit_at_end_of_day(self):
         s = Snap4(cutoff=uk(28, 0), budget=1013.0, spend_gbp=100.0, sales_gbp=250.0, blended=2.5)
-        d = decide_eod(Cfg4(max_carry_mult=2), dt.date(2026, 11, 27), s, False, start_budget=300.0)
+        d = decide_eod(Cfg4(max_carry_mult=2, safe_morning=0), dt.date(2026, 11, 27), s, False, start_budget=300.0)
         self.assertEqual((d["action"], d["budget_after"]), ("eod_keep_capped", 600.0))
         s2 = Snap4(cutoff=uk(28, 0), budget=500.0, spend_gbp=100.0, sales_gbp=250.0, blended=2.5)
-        self.assertEqual(decide_eod(Cfg4(max_carry_mult=2), dt.date(2026, 11, 27), s2, False, start_budget=300.0)["action"],
+        self.assertEqual(decide_eod(Cfg4(max_carry_mult=2, safe_morning=0), dt.date(2026, 11, 27), s2, False, start_budget=300.0)["action"],
                          "eod_keep")
         self.assertEqual(decide_eod(C, dt.date(2026, 11, 27), s, False, start_budget=300.0)["action"], "eod_keep")
 
@@ -1122,7 +1124,7 @@ class AuditRun(RunV4):
     def test_r1_live_carry_cap_writes_the_limit(self):
         h, o = day27(spend_per_hour=1.0, orders_at=((8, 10), (9, 30), (10, 10), (10, 40)))
         f = Fake(hours=h, orders=o)
-        cfg = Cfg4(max_carry_mult=2)
+        cfg = Cfg4(max_carry_mult=2, safe_morning=0)
         self.go(f, uk(27, 10, 50), live=True, cfg=cfg); self.go(f, uk(27, 11, 50), live=True, cfg=cfg)   # 300->450->675
         rec = self.go(f, uk(28, 0, 50), live=True, cfg=cfg)
         self.assertEqual((rec["decision"]["action"], rec["decision"]["budget_after"]), ("eod_keep_capped", 600.0))
@@ -1177,7 +1179,7 @@ class BacktestFixes(unittest.TestCase):
         self.assertIsNone(backtest4.marginal_of("A"))
         data = backtest4.Data(self.ds())
         log, pd, _ = backtest4.simulate(data, [dt.date(2026, 11, 17)], SCHED, backtest4.budget_path([]), "1.9",
-                                        cfg=Cfg4(max_budget=450))
+                                        cfg=Cfg4(max_budget=450, safe_morning=0))
         self.assertEqual(max(r["budget_after"] for r in log), 450.0)
         self.assertIn("hold_cap", [r["action"] for r in log])
         with tempfile.TemporaryDirectory() as d:
@@ -1186,3 +1188,257 @@ class BacktestFixes(unittest.TestCase):
             for m in ("1.3", "1.6", "1.9"):
                 for name in ("flat $300", "no cap", "max $1,200", "max $2,400", "carry <= 2x"):
                     self.assertIn((name, m), sc)
+            self.assertEqual({(r["rules"], r["model"]) for r in res["ruleset_compare"]},
+                             {(r, m) for r in ("old v4", "safe morning") for m in ("A", "B", "1.6", "1.3")})
+            self.assertTrue(os.path.exists(os.path.join(d, "ruleset_compare_days.csv")))
+
+
+# ============================================================================================ safe morning (30 Nov 2026)
+def nov30(h, m=0):
+    return uk(30, h, m)
+
+
+def dec1(h, m=0):
+    return uk(1, h, m, month=12)
+
+
+def walk(cfg, st, steps, budget=300.0):
+    """steps: [(uk_hour, blended, spend_gbp, new_orders)] on 30 Nov -> (decisions, state, budget)."""
+    out = []
+    for h, b, sp, n in steps:
+        d, st = decide_check(cfg, snap(b, spend=sp, orders=n, budget=budget, c=nov30(h)), st)
+        out.append(d); budget = d["budget_after"]
+    return out, st, budget
+
+
+class SafeMorningConfig(unittest.TestCase):
+    def test_defaults_and_env(self):
+        self.assertEqual((N.safe_morning, N.morning_end_uk, N.min_cut_spend_gbp, N.base, N.gate_spend_gbp, N.max_budget),
+                         (1, 12, 60.0, 300.0, 25.0, 0.0))
+        c = Cfg4.from_env({"SURF4_MORNING_END_UK": "11", "SURF4_MIN_CUT_SPEND_GBP": "80", "SURF4_SAFE_MORNING": "1"})
+        self.assertEqual((c.morning_end_uk, c.min_cut_spend_gbp, c.cut_gate_gbp()), (11, 80.0, 80.0))
+        self.assertEqual((N.cut_gate_gbp(), C.cut_gate_gbp()), (60.0, 25.0))
+        self.assertEqual(Cfg4(gate_spend_gbp=90).cut_gate_gbp(), 90.0)     # the larger gate wins
+        for k, v in (("SURF4_SAFE_MORNING", "2"), ("SURF4_MORNING_END_UK", "0"), ("SURF4_MORNING_END_UK", "24"),
+                     ("SURF4_MIN_CUT_SPEND_GBP", "-1")):
+            with self.assertRaises(ValueError, msg=k):
+                Cfg4.from_env({k: v})
+
+    def test_phase_boundaries(self):
+        self.assertEqual([N.phase(nov30(h)) for h in (8, 11, 12, 13, 23)], ["morning", "morning", "noon", "day", "day"])
+        self.assertEqual(N.phase(uk(15, 12, month=7)), "noon")             # BST: still 12:00 UK
+        self.assertEqual(C.phase(nov30(8)), "day")                         # old rules: no morning
+
+
+class SafeMorningPure(unittest.TestCase):
+    def test_a_carry_empty_morning_then_restore_then_evening_undo(self):
+        st = dict(new_day_state(), carry=1013.0)
+        steps = [(8, 0.0, 12.6, 0), (9, 0.0, 29.9, 0), (10, 0.0, 48.2, 0), (11, 0.0, 67.9, 0), (12, 0.0, 83.1, 0)]
+        ds, st, b = walk(N, st, steps)
+        self.assertEqual([d["action"] for d in ds], ["hold_morning"] * 5)          # no cut all morning, even at GBP 83
+        self.assertEqual([d["budget_after"] for d in ds], [300.0] * 5)
+        self.assertEqual((st["cuts"], st["undos"], st["wait"], st["restore_done"]), (0, 0, 0, False))
+        ds, st, b = walk(N, st, [(13, 1.23, 102.0, 3)], b)                         # afternoon, bad, at $300: nothing lower
+        self.assertEqual((ds[0]["action"], b, st["wait"]), ("hold_floor", 300.0, 0))
+        ds, st, b = walk(N, st, [(15, 2.24, 125.7, 6)], b)                         # raise rule met -> restore
+        d = ds[0]
+        self.assertEqual((d["action"], d["budget_before"], d["budget_after"], d["stack"]), ("restore", 300.0, 1013.0, [300.0]))
+        self.assertEqual((st["raises"], st["restore_done"], st["last_raise_cutoff"]), (1, True, nov30(15).isoformat()))
+        ds, st, b = walk(N, st, [(16, 2.19, 160.0, 1)], b)                         # 1 new order: hold
+        self.assertEqual((ds[0]["action"], b), ("hold", 1013.0))
+        ds, st, b = walk(N, st, [(19, 1.80, 200.0, 0)], b)                         # evening drop -> undo to 300, wait
+        self.assertEqual((ds[0]["action"], b, st["stack"], st["wait"]), ("undo", 300.0, [], 1))
+        ds, st, b = walk(N, st, [(20, 2.3, 220.0, 3), (21, 2.3, 230.0, 3)], b)
+        self.assertEqual([d["action"] for d in ds], ["hold_wait", "raise"])        # waited, then x1.5 - no 2nd restore
+        self.assertEqual(b, 450.0)
+
+    def test_b_strong_morning_raise_then_noon_restore(self):
+        st = dict(new_day_state(), carry=1013.0)
+        ds, st, b = walk(N, st, [(8, 0.0, 10.0, 0), (9, 2.5, 30.0, 3), (10, 1.5, 45.0, 0), (11, 1.9, 60.0, 0)])
+        self.assertEqual([d["action"] for d in ds], ["hold_morning", "raise", "hold_morning", "hold"])
+        self.assertEqual((b, st["stack"], st["restore_done"]), (450.0, [300.0], False))   # x1.5 in the morning, no restore
+        ds, st, b = walk(N, st, [(12, 2.3, 80.0, 2)], b)                           # 12:00 good -> restore (1013 > 450)
+        self.assertEqual((ds[0]["action"], b, st["stack"]), ("restore", 1013.0, [300.0, 450.0]))
+        ds, st, b = walk(N, st, [(13, 1.7, 100.0, 0)], b)                          # undo goes back to 450
+        self.assertEqual((ds[0]["action"], b, st["wait"]), ("undo", 450.0, 1))
+
+    def test_noon_bad_is_still_morning_for_cuts(self):
+        st = dict(new_day_state(), stack=[300.0])
+        ds, st, b = walk(N, st, [(12, 1.2, 100.0, 0), (13, 1.2, 110.0, 0)], 450.0)
+        self.assertEqual([d["action"] for d in ds], ["hold_morning", "undo"]); self.assertEqual(b, 300.0)
+
+    def test_carry_not_above_budget_is_a_normal_raise_and_uses_up_the_restore(self):
+        st = dict(new_day_state(), carry=400.0)
+        ds, st, b = walk(N, st, [(9, 2.5, 30.0, 3), (13, 2.5, 80.0, 2), (15, 1.7, 100.0, 0), (19, 1.0, 150.0, 0),
+                                 (20, 2.5, 200.0, 5), (21, 2.5, 220.0, 5)])
+        self.assertEqual([d["action"] for d in ds], ["raise", "raise", "undo", "undo", "hold_wait", "raise"])
+        self.assertEqual([d["budget_after"] for d in ds], [450.0, 675.0, 450.0, 300.0, 300.0, 450.0])   # never "restore"
+
+    def test_no_carry_means_normal_raise(self):
+        ds, st, b = walk(N, new_day_state(), [(15, 2.24, 125.0, 6)])
+        self.assertEqual((ds[0]["action"], b, st["restore_done"]), ("raise", 450.0, True))
+
+    def test_restore_waits_for_the_raise_rule(self):
+        st = dict(new_day_state(), carry=1013.0, stack=[300.0], wait=1)
+        ds, st, b = walk(N, st, [(13, 2.5, 80.0, 3), (15, 2.5, 90.0, 1), (16, 2.5, 100.0, 3)], 450.0)
+        self.assertEqual([d["action"] for d in ds], ["hold_wait", "hold", "restore"])  # wait, < 2 orders, then restore
+        self.assertEqual(b, 1013.0)
+
+    def test_restore_respects_the_cap(self):
+        c = Cfg4(max_budget=800)
+        ds, st, b = walk(c, dict(new_day_state(), carry=1013.0), [(15, 2.5, 90.0, 3)])
+        self.assertEqual((ds[0]["action"], b), ("restore", 800.0))
+        self.assertIn("SURF4_MAX_BUDGET", ds[0]["reason"])
+
+    def test_d_cut_gate_60(self):
+        ds, st, b = walk(N, dict(new_day_state(), stack=[300.0]), [(13, 1.2, 40.0, 0), (14, 1.2, 70.0, 0)], 450.0)
+        self.assertEqual([d["action"] for d in ds], ["hold_gate", "undo"]); self.assertEqual(b, 300.0)
+        self.assertIn("£60", ds[0]["reason"])
+        ds, st, b = walk(N, new_day_state(), [(13, 1.2, 40.0, 0), (14, 1.2, 70.0, 0)], 1000.0)   # no raise: cut 50%
+        self.assertEqual([d["action"] for d in ds], ["hold_gate", "cut"]); self.assertEqual(b, 500.0)
+        ds, _, _ = walk(Cfg4(min_cut_spend_gbp=80), new_day_state(), [(14, 1.2, 70.0, 0)], 1000.0)
+        self.assertEqual(ds[0]["action"], "hold_gate")
+
+    def test_morning_raise_needs_no_spend_gate(self):                 # the GBP 25 gate never applied to raises
+        ds, _, b = walk(N, new_day_state(), [(8, 3.0, 10.0, 2)])
+        self.assertEqual((ds[0]["action"], b), ("raise", 450.0))
+
+    def test_c_bad_day_resets_and_leaves_no_carry(self):
+        ds, st, b = walk(N, new_day_state(), [(h, 1.0, 20.0 * (h - 7), 0) for h in (8, 9, 10, 11, 12, 13, 15, 16, 19, 23)])
+        self.assertTrue(all(d["budget_after"] == 300.0 for d in ds))
+        self.assertEqual([d["action"] for d in ds[:5]], ["hold_morning"] * 5)
+        self.assertEqual({d["action"] for d in ds[5:]}, {"hold_floor"})
+        e = decide_eod(N, dt.date(2026, 11, 30), Snap4(cutoff=dec1(0), budget=b, spend_gbp=300.0, sales_gbp=300.0,
+                                                       blended=1.0), False)
+        self.assertEqual((e["action"], e["budget_after"], e["carry"]), ("eod_reset", 300.0, None))
+
+    def test_eod_keep_sets_base_and_carries(self):
+        s = Snap4(cutoff=dec1(0), budget=1013.0, spend_gbp=300.0, sales_gbp=600.0, blended=2.0)
+        e = decide_eod(N, dt.date(2026, 11, 30), s, False)
+        self.assertEqual((e["action"], e["budget_before"], e["budget_after"], e["carry"]), ("eod_keep", 1013.0, 300.0, 1013.0))
+        e = decide_eod(Cfg4(max_carry_mult=2), dt.date(2026, 11, 30), s, False, start_budget=300.0)
+        self.assertEqual((e["action"], e["budget_after"], e["carry"]), ("eod_keep_capped", 300.0, 600.0))
+        e = decide_eod(C, dt.date(2026, 11, 30), s, False)                       # old rules unchanged
+        self.assertEqual((e["action"], e["budget_after"], "carry" in e), ("eod_keep", 1013.0, False))
+
+    def test_e_old_day_state_without_carry_keys(self):
+        old = {"cuts": 5, "evals": [nov30(h).isoformat() for h in (8, 9, 10, 11, 12, 13, 15, 16)],
+               "last_raise_cutoff": nov30(16).isoformat(), "manual_at": None, "raises": 1, "stack": [327.0],
+               "start_budget": 1013.0, "undos": 0, "wait": 0}                      # = the live 30 Nov 16:53 state
+        d, st = decide_check(N, snap(1.7, spend=200.0, orders=0, budget=491.0, c=nov30(19)), old)
+        self.assertEqual((d["action"], d["budget_after"], st["carry"], st["restore_done"]), ("undo", 327.0, None, False))
+        d, st = decide_check(N, snap(2.5, spend=200.0, orders=3, budget=491.0, c=nov30(19)), old)
+        self.assertEqual((d["action"], d["budget_after"]), ("raise", 737.0))
+
+    def test_manual_change_drops_the_carry(self):
+        ds, _ = rules4.apply_manual(dict(new_day_state(), carry=1013.0), dt.date(2026, 11, 30),
+                             [(nov30(10), 300.0, 500.0, "WEB")])
+        self.assertIsNone(ds["carry"])
+
+
+LIVE_30NOV = {"cuts": 5, "evals": ["2026-11-30T08:00:00+00:00", "2026-11-30T09:00:00+00:00", "2026-11-30T10:00:00+00:00",
+                                   "2026-11-30T11:00:00+00:00", "2026-11-30T12:00:00+00:00", "2026-11-30T13:00:00+00:00",
+                                   "2026-11-30T15:00:00+00:00", "2026-11-30T16:00:00+00:00"],
+              "last_raise_cutoff": "2026-11-30T16:00:00+00:00", "manual_at": None, "raises": 1, "stack": [327.0],
+              "start_budget": 1013.0, "undos": 0, "wait": 0}
+
+
+class SafeMorningRun(RunV4):
+    def live_like_state(self):
+        """The state file as the Railway volume holds it on 30 Nov 2026 ~18:00 UTC (no carry fields anywhere)."""
+        st = self.store.load()
+        st["v4"] = {"virtual_budget": 491.0, "last_mode": "dry", "rows": [],
+                    "days": {"2026-11-29": {"stack": [300.0, 450.0, 675.0], "evals": [], "raises": 3, "undos": 0,
+                                            "cuts": 0, "wait": 0, "last_raise_cutoff": "2026-11-29T23:00:00+00:00",
+                                            "manual_at": None, "start_budget": 300.0},
+                             "2026-11-30": json.loads(json.dumps(LIVE_30NOV))},
+                    "eod": {"2026-11-29": {"action": "eod_keep", "at": "2026-11-30T00:50:42.124374+00:00",
+                                           "blended": 3.2831, "budget_after": 1013.0, "budget_before": 1013.0}}}
+        self.store.save(st)
+
+    def data(self):
+        hours = {nov30(h): 5.0 for h in range(7, 24)}
+        hours.update({dec1(h): 5.0 for h in range(7, 24)})
+        orders = [node(f"#A{i}", nov30(h, 10), total=30.0, lines=((30, 0),)) for i, h in enumerate((8, 9, 10, 11, 13, 14))]
+        orders += [node("#B1", nov30(17, 10), total=30.0, lines=((30, 0),)), node("#B2", nov30(18, 10), total=30.0,
+                                                                                  lines=((30, 0),))]
+        orders += [node(f"#C{i}", dec1(h, 10), total=30.0, lines=((30, 0),)) for i, h in enumerate((13, 13, 14))]
+        return hours, orders
+
+    def test_e_migration_then_eod_carry_then_restore_dry_run(self):
+        self.live_like_state()
+        h, o = self.data()
+        f = Fake(budget=300.0, hours=h, orders=o)
+        rec = self.go(f, nov30(19, 50), cfg=N)          # first run on the new code: today's old-format state
+        d = rec["decision"]                              # GBP 48 spend, GBP 240 sales, 2 new since 16:00 -> raise
+        self.assertEqual((d["action"], d["budget_before"], d["budget_after"]), ("raise", 491.0, 737.0))
+        ds = self.store.load()["v4"]["days"]["2026-11-30"]
+        self.assertEqual((ds["carry"], ds["restore_done"], ds["stack"], ds["cuts"]), (None, True, [327.0, 491.0], 5))
+        self.assertEqual(f.writes, [])
+        rec = self.go(f, dec1(0, 50), cfg=N)            # end of day: 240 / 68 -> keep: carry 737, start at 300
+        d = rec["decision"]
+        self.assertEqual((d["action"], d["budget_before"], d["budget_after"], d["carry"]), ("eod_keep", 737.0, 300.0, 737.0))
+        v = self.store.load()["v4"]
+        self.assertEqual((v["virtual_budget"], v["eod"]["2026-11-30"]["carry"]), (300.0, 737.0))
+        self.assertIn("carry $737", " ".join(rec["foot"]))
+        rec = self.go(f, dec1(8, 50), cfg=N)            # 1 Dec morning: no sales -> safe hold at 300
+        self.assertEqual((rec["decision"]["action"], rec["decision"]["budget_after"]), ("hold_morning", 300.0))
+        self.assertEqual(self.store.load()["v4"]["days"]["2026-12-01"]["carry"], 737.0)
+        rec = self.go(f, dec1(15, 50), cfg=N)           # 3 orders, GBP 90 / GBP 32 -> restore 737
+        d = rec["decision"]
+        self.assertEqual((d["action"], d["budget_before"], d["budget_after"]), ("restore", 300.0, 737.0))
+        self.assertEqual(self.store.load()["v4"]["virtual_budget"], 737.0); self.assertEqual(f.writes, [])
+        self.assertIn("RESTORE", self.msgs[-1])
+
+    def test_old_eod_record_gives_no_carry(self):
+        self.live_like_state()
+        st = self.store.load(); del st["v4"]["days"]["2026-11-30"]; self.store.save(st)   # a fresh day after an old keep
+        h, o = self.data()
+        rec = self.go(Fake(hours=h, orders=o), nov30(13, 50), cfg=N)
+        self.assertIsNone(self.store.load()["v4"]["days"]["2026-11-30"]["carry"])
+        self.assertEqual(rec["decision"]["action"], "raise")                     # x1.5 of 491, not a restore
+
+    def test_live_eod_keep_writes_the_base(self):
+        h, o = day27(spend_per_hour=1.0, orders_at=((8, 10), (20, 0)))
+        f = Fake(budget=675.0, hours=h, orders=o)
+        rec = self.go(f, uk(28, 0, 50), live=True, cfg=N)
+        self.assertEqual((rec["decision"]["action"], f.writes), ("eod_keep", [300_000_000]))
+        self.assertEqual(self.store.load()["v4"]["eod"]["2026-11-27"]["carry"], 675.0)
+
+    def test_live_eod_keep_write_failure_is_retried(self):
+        h, o = day27(spend_per_hour=1.0, orders_at=((8, 10), (20, 0)))
+        f = Fake(budget=675.0, hours=h, orders=o); f.fail["write"] = 1
+        self.assertEqual(self.go(f, uk(28, 0, 50), live=True, cfg=N)["decision"]["action"], "write_failed")
+        self.assertNotIn("2026-11-27", self.store.load()["v4"]["eod"])
+        del f.fail["write"]
+        rec = self.go(f, uk(28, 1, 20), live=True, cfg=N)
+        self.assertEqual((rec["decision"]["action"], f.writes), ("eod_keep", [300_000_000]))
+
+    def test_c_bad_day_run_resets_and_next_day_has_no_carry(self):
+        h, o = day27(spend_per_hour=10.0, orders_at=())
+        h.update({uk(28, k): 5.0 for k in range(7, 24)})
+        o = [node("#X1", uk(28, 13, 10)), node("#X2", uk(28, 14, 10)), node("#X3", uk(28, 14, 20))]
+        f = Fake(budget=300.0, hours=h, orders=o)
+        self.assertEqual(self.go(f, uk(27, 10, 50), cfg=N)["decision"]["action"], "hold_morning")
+        self.assertEqual(self.go(f, uk(27, 13, 50), cfg=N)["decision"]["action"], "hold_gate")    # GBP 48 < 60
+        self.assertEqual(self.go(f, uk(27, 16, 50), cfg=N)["decision"]["action"], "hold_floor")   # GBP 72, at $300
+        rec = self.go(f, uk(28, 0, 50), cfg=N)
+        self.assertEqual((rec["decision"]["action"], rec["decision"]["carry"]), ("eod_reset", None))
+        self.assertNotIn("carry", self.store.load()["v4"]["eod"]["2026-11-27"])
+        rec = self.go(f, uk(28, 15, 50), cfg=N)                                   # GBP 120 sales / GBP 32 -> x1.5 only
+        self.assertEqual((rec["decision"]["action"], rec["decision"]["budget_after"]), ("raise", 450.0))
+        self.assertIsNone(self.store.load()["v4"]["days"]["2026-11-28"]["carry"])
+
+
+class SafeMorningBacktest(unittest.TestCase):
+    def test_carry_flows_to_the_next_day(self):
+        ds = tiny_dataset()
+        data = backtest4.Data(ds)
+        log, pd, _ = backtest4.simulate(data, [dt.date(2026, 11, 17), dt.date(2026, 11, 18)], SCHED,
+                                        backtest4.budget_path([]), "1.9", cfg=N)
+        self.assertEqual(pd[0]["next_day_start"], 300.0)
+        self.assertEqual(pd[1]["carry_in"], pd[0]["next_carry"])
+        self.assertTrue(all(r["action"] not in ("undo", "cut") or r["data_through_uk"][-5:] > "12:00" for r in log))
+        log0, pd0, _ = backtest4.simulate(data, [dt.date(2026, 11, 17), dt.date(2026, 11, 18)], SCHED,
+                                          backtest4.budget_path([]), "1.9", cfg=C)
+        self.assertIsNone(pd0[1]["carry_in"])

@@ -31,6 +31,14 @@
 #          00:50-04:59 that is NY 19:50-23:59 of the old account day (no Testing ad hours left), after 05:00 UK it is
 #          the new NY day before its first ad hour (NY 02:00 = UK 07:00): either way the new amount is in place
 #          before the first ad hour of the Google day that the next UK ad day falls in.
+# SAFE MORNING (owner 30 Nov 2026, SURF4_SAFE_MORNING=1 default; 0 = the rules above unchanged):
+#   - every UK day starts at the base $300: the end-of-day "keep" sets $300 and remembers the kept budget as `carry`
+#     (eod record + the next day's state); a reset leaves no carry.
+#   - cutoffs up to and including SURF4_MORNING_END_UK (12):00 UK: no undo / cut ("hold_morning"); raises x1.5 as usual.
+#   - restore: the first check with cutoff >= 12:00 UK that meets the raise rule (>= 2.0, >= 2 new orders, no wait)
+#     takes the day's one restore decision: carry > budget -> budget = carry in one step ("restore", pushed on the
+#     stack like a raise, so an undo goes back); else a normal x1.5 raise. A manual budget change (live) drops the carry.
+#   - undo / cut only for cutoffs after 12:00 UK and day spend >= max(SURF4_GATE_SPEND_GBP, SURF4_MIN_CUT_SPEND_GBP=60).
 # SAFETY  any API error / missing data (incl. an ad hour with no Ads spend reported) -> no change, logged, not
 #         marked judged (a later run in the same hour retries). No budget cap, no change limit.
 import copy
@@ -63,6 +71,10 @@ class Cfg4:
                                    # start budget into tomorrow; 0 = off (owner rule: keep the whole end budget)
     fx_min: float = 0.5            # SURF4_FX_MIN / SURF4_FX_MAX: a USD->GBP rate outside this range is bad data
     fx_max: float = 1.0
+    safe_morning: int = 1          # SURF4_SAFE_MORNING: 1 = "safe morning" rules (owner 30 Nov 2026); 0 = v4 as before
+    morning_end_uk: int = 12       # SURF4_MORNING_END_UK: cutoffs <= this UK hour = morning (no undo / cut); the
+                                   # carry restore may happen from the cutoff at this hour on
+    min_cut_spend_gbp: float = 60.0  # SURF4_MIN_CUT_SPEND_GBP: day spend needed before an undo / cut (safe morning)
 
     @classmethod
     def from_env(cls, env=None):
@@ -97,7 +109,27 @@ class Cfg4:
             raise ValueError("SURF4_FX_MIN must be > 0 and < SURF4_FX_MAX")
         if not 0 <= self.settle_min < 60:
             raise ValueError("SURF4_SETTLE_MIN must be 0-59")
+        if self.safe_morning not in (0, 1):
+            raise ValueError("SURF4_SAFE_MORNING must be 0 or 1")
+        if not 1 <= self.morning_end_uk <= 23:
+            raise ValueError("SURF4_MORNING_END_UK must be 1-23")
+        if self.min_cut_spend_gbp < 0:
+            raise ValueError("SURF4_MIN_CUT_SPEND_GBP must be >= 0")
         return self
+
+    def cut_gate_gbp(self):
+        """Day spend (GBP) needed before an undo / cut: the old GBP 25 gate, raised to SURF4_MIN_CUT_SPEND_GBP under
+        the safe-morning rules."""
+        return max(self.gate_spend_gbp, self.min_cut_spend_gbp) if self.safe_morning else self.gate_spend_gbp
+
+    def phase(self, cutoff_utc):
+        """'morning' (UK cutoff before morning_end_uk:00: no undo / cut, no restore yet), 'noon' (exactly morning_end_uk:00:
+        restore allowed, still no undo / cut), 'day' (later: normal surfing). Always 'day' when safe_morning is off."""
+        if not self.safe_morning:
+            return "day"
+        t = cutoff_utc.astimezone(UK)
+        m, end = t.hour * 60 + t.minute, self.morning_end_uk * 60
+        return "morning" if m < end else ("noon" if m == end else "day")
 
 
 def cmp_round(x):
@@ -251,8 +283,10 @@ def figures(kept, hours, usd_gbp, day, c, count_from):
 
 
 def new_day_state():
+    # carry: the budget yesterday's end-of-day "keep" remembered for today's restore (None = no carry);
+    # restore_done: the one restore decision of the day was taken (day states saved before 30 Nov 2026 lack both keys)
     return {"stack": [], "last_raise_cutoff": None, "wait": 0, "evals": [], "raises": 0, "undos": 0, "cuts": 0,
-            "manual_at": None, "start_budget": None}
+            "manual_at": None, "start_budget": None, "carry": None, "restore_done": False}
 
 
 def count_from(day_state, ad_start):
@@ -291,6 +325,7 @@ def apply_manual(day_state, day, mevents):
     if seen and dt.datetime.fromisoformat(seen) >= last[0]:
         return ds, None
     ds["stack"], ds["manual_at"], ds["wait"] = [], last[0].isoformat(), 0
+    ds["carry"] = None                        # the owner set the budget: no automatic restore to yesterday's carry
     return ds, last
 
 
@@ -364,10 +399,17 @@ def decide_check(cfg, s, state):
     st["evals"] = st["evals"][-47:] + [key]
     m = f"day blended {b:.2f} on £{s.spend_gbp:,.2f} spend / £{s.sales_gbp:,.2f} true sales, {s.new_orders} new orders"
     act, new = "hold", s.budget
-    if b < cfg.undo_roas:
-        if s.spend_gbp < cfg.gate_spend_gbp:
+    phase = cfg.phase(s.cutoff)
+    gate = cfg.cut_gate_gbp()
+    carry = st.get("carry")
+    if b < cfg.undo_roas and phase != "day":
+        act = "hold_morning"
+        d["reason"] = (f"{m}: < {cfg.undo_roas:g} but safe morning (cutoffs up to {cfg.morning_end_uk:02d}:00 UK) -> "
+                       "hold (no undo / cut before the afternoon)")
+    elif b < cfg.undo_roas:
+        if s.spend_gbp < gate:
             act = "hold_gate"
-            d["reason"] = (f"{m}: < {cfg.undo_roas:g} but day spend £{s.spend_gbp:,.2f} < £{cfg.gate_spend_gbp:g} "
+            d["reason"] = (f"{m}: < {cfg.undo_roas:g} but day spend £{s.spend_gbp:,.2f} < £{gate:g} "
                            "minimum-data gate -> hold (no undo / cut)")
         else:
             undo = bool(st["stack"])
@@ -398,7 +440,24 @@ def decide_check(cfg, s, state):
         elif waiting:
             act = "hold_wait"
             d["reason"] = f"{m}: >= {cfg.raise_roas:g} but this is the check right after an undo / cut -> wait, hold"
+        elif phase != "morning" and cfg.safe_morning and not st["restore_done"] and carry and \
+                (min(float(carry), float(cfg.max_budget)) if cfg.max_budget > 0 else float(carry)) > s.budget + 0.5:
+            # restore: the first afternoon check that meets the raise rule jumps straight to yesterday's carry (once)
+            new = min(float(carry), float(cfg.max_budget)) if cfg.max_budget > 0 else float(carry)
+            act = "restore"
+            st["restore_done"] = True
+            st["stack"].append(float(s.budget)); st["raises"] += 1
+            st["last_raise_cutoff"] = key
+            d["reason"] = (f"{m}: >= {cfg.raise_roas:g} and >= {cfg.min_new_orders} new orders, first such check from "
+                           f"{cfg.morning_end_uk:02d}:00 UK -> restore yesterday's kept budget ${float(carry):,.0f}"
+                           + (f", capped at SURF4_MAX_BUDGET ${new:,.0f}" if new < float(carry) - 0.5 else "")
+                           + " (counts as a raise: an undo goes back to "
+                           f"${s.budget:,.0f})")
         else:
+            if phase != "morning" and cfg.safe_morning and not st["restore_done"]:
+                # the first afternoon check that meets the raise rule takes the day's one restore decision: no carry,
+                # or the budget is already at / above it -> a normal x1.5 raise and no restore later today
+                st["restore_done"] = True
             want = round_dollar(s.budget * cfg.raise_mult)
             capped = cfg.max_budget > 0 and want > cfg.max_budget
             new = max(s.budget, float(cfg.max_budget)) if capped else want
@@ -416,6 +475,8 @@ def decide_check(cfg, s, state):
         d["reason"] = f"{m}: between {cfg.undo_roas:g} and {cfg.raise_roas:g} -> hold"
     d["action"], d["budget_after"] = act, float(new)
     d["stack"], d["wait"] = list(st["stack"]), st["wait"]
+    if cfg.safe_morning:
+        d["phase"], d["carry"], d["restore_done"] = phase, st.get("carry"), st["restore_done"]
     return d, st
 
 
@@ -455,7 +516,17 @@ def decide_eod(cfg, day, s, done, manual_today=(), start_budget=None):
                 d["action"], d["budget_after"] = "eod_keep_capped", float(lim)
                 d["reason"] = (f"{m} >= {cfg.keep_roas:g} -> keep, but SURF4_MAX_CARRY_MULT {cfg.max_carry_mult:g} x the "
                                f"day's start ${start_budget:,.0f} limits tomorrow to ${lim:,.0f}")
+        if cfg.safe_morning:
+            # safe morning: the kept budget is remembered as tomorrow's carry (restored from the afternoon when the
+            # raise rule holds); tomorrow still starts at the base
+            d["carry"] = float(d["budget_after"])
+            d["budget_after"] = float(cfg.base)
+            d["reason"] += (f"; safe morning: carry ${d['carry']:,.0f} for tomorrow's restore, tomorrow starts at the "
+                            f"base ${cfg.base:,.0f}")
     else:
         d["action"], d["budget_after"] = "eod_reset", float(cfg.base)
         d["reason"] = f"{m} < {cfg.keep_roas:g} -> reset to ${cfg.base:,.0f}"
+        if cfg.safe_morning:
+            d["carry"] = None
+            d["reason"] += " (no carry for tomorrow)"
     return d

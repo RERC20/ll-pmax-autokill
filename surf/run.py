@@ -27,6 +27,8 @@
 # raise x1.5 / hold / undo-stack / cut 50% / end-of-day keep or reset; SURF4_* overrides). v4 plans every run itself
 # from the clock (run_v4): the :50 run judges the day through the hour that ended 50 min earlier, the :05 / :20 runs
 # only catch up if it failed, the 00:50 run (retries to 06:50) makes the end-of-day decision. State under "v4".
+# Safe morning (SURF4_SAFE_MORNING=1, default): the end-of-day decision always sets $300 for the new UK day; a "keep"
+# stores the kept budget as "carry" in v4.eod[day] and the next day state, restored once from 12:00 UK (rules4.py).
 import argparse
 import datetime as dt
 import html
@@ -498,8 +500,9 @@ COLS4 = [("time", 9, "<"), ("spend£", 7, ">"), ("sales£", 7, ">"), ("blend", 5
 LABEL4 = {"raise": "RAISE", "undo": "UNDO", "cut": "CUT 50%", "hold": "HOLD", "hold_gate": "HOLD gate",
           "hold_wait": "HOLD wait", "hold_floor": "HOLD min", "hold_cap": "HOLD cap", "eod_keep_capped": "EOD keep≤",
           "eod_keep_manual": "EOD owner", "hold_error": "NO DATA", "paused": "PAUSED", "eod_keep": "EOD keep",
-          "eod_reset": "EOD reset", "write_failed": "WRITE ERR", "refused": "REFUSED"}
-CHANGE4 = ("raise", "undo", "cut", "eod_reset", "eod_keep_capped")
+          "eod_reset": "EOD reset", "write_failed": "WRITE ERR", "refused": "REFUSED", "restore": "RESTORE",
+          "hold_morning": "HOLD am"}
+CHANGE4 = ("raise", "restore", "undo", "cut", "eod_reset", "eod_keep", "eod_keep_capped")
 
 
 def table_row4(d):
@@ -660,6 +663,11 @@ def run_v4(now_utc, cfg, live, store):
         return base_rec
     if kind == "check" and new_ds:
         ds["start_budget"] = budget
+    if kind == "check" and (new_ds or "carry" not in ds):
+        # safe morning: yesterday's end-of-day "keep" left a carry in its eod record (records written before
+        # 30 Nov 2026 have none -> no carry); a day state saved before then gets the key here
+        ds["carry"] = (v["eod"].get((day - dt.timedelta(days=1)).isoformat()) or {}).get("carry") if cfg.safe_morning \
+            else None
 
     status = camp["status"] if not cproblems else "MISCONFIGURED (" + "; ".join(cproblems) + ")"
     manual, mev, floor, extra, applied = [], [], None, {}, None
@@ -722,6 +730,8 @@ def run_v4(now_utc, cfg, live, store):
             v["eod"][key] = eod_rec
     eod_rec = ({"action": dec["action"], "blended": dec["blended"], "budget_before": budget,
                 "budget_after": dec["budget_after"], "at": now_utc.isoformat()} if kind == "eod" and judged else None)
+    if eod_rec is not None and dec.get("carry") is not None:
+        eod_rec["carry"] = dec["carry"]
     if change and live:
         # mark the cutoff / day as decided BEFORE writing: a crash after the write can never cause a second write
         commit(ds2, eod_rec); st["v4"] = v; store.save(st)
@@ -765,6 +775,15 @@ def run_v4(now_utc, cfg, live, store):
                     f"{dec.get('stack', ds.get('stack'))} | wait {dec.get('wait', ds.get('wait'))} | gate £{cfg.gate_spend_gbp:g} | "
                     + (f"NY floor ${floor:,.2f}" if floor is not None else "NY floor n/a")
                     + (f" | cap ${cfg.max_budget:,.0f}" if cfg.max_budget > 0 else " | no cap"))
+        if cfg.safe_morning:
+            dsx = v["days"].get(key) or ds
+            foot.append(f"Safe morning: no undo / cut up to {cfg.morning_end_uk:02d}:00 UK, then only with day spend >= "
+                        f"£{cfg.cut_gate_gbp():g} | carry " + (f"${dsx['carry']:,.0f}" if dsx.get("carry") else "none")
+                        + (" (restore decision taken)" if dsx.get("restore_done") else ""))
+    elif cfg.safe_morning and dec.get("action") in ("eod_keep", "eod_keep_capped", "eod_reset"):
+        foot.append("Safe morning: tomorrow starts at $" + f"{cfg.base:,.0f}" + (
+            f", carry ${dec['carry']:,.0f} restored from {cfg.morning_end_uk:02d}:00 UK when the raise rule holds"
+            if dec.get("carry") else ", no carry"))
     rec = dict(base_rec, figures={k: val for k, val in fig.items() if not k.startswith("_")}, decision=dec,
                manual_recent=manual, manual_today=[(t.isoformat(), o, n, cl) for t, o, n, cl in manual_today],
                floor=floor, problems=problems, warnings=warnings, **extra,
