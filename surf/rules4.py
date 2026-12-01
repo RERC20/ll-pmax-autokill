@@ -75,6 +75,11 @@ class Cfg4:
     morning_end_uk: int = 12       # SURF4_MORNING_END_UK: cutoffs <= this UK hour = morning (no undo / cut); the
                                    # carry restore may happen from the cutoff at this hour on
     min_cut_spend_gbp: float = 60.0  # SURF4_MIN_CUT_SPEND_GBP: day spend needed before an undo / cut (safe morning)
+    # DOUBLE (owner 1 Dec 2026): the first check of the UK day with day blended >= double_roas AND day ad spend >=
+    # double_min_spend_usd doubles the budget once (no new-order condition); every later check uses the normal rules.
+    double_roas: float = 3.0       # SURF4_DOUBLE_ROAS (0 = off)
+    double_min_spend_usd: float = 100.0  # SURF4_DOUBLE_MIN_SPEND_USD: day account spend (USD) needed for the double
+    double_mult: float = 2.0       # SURF4_DOUBLE_MULT
 
     @classmethod
     def from_env(cls, env=None):
@@ -286,7 +291,8 @@ def new_day_state():
     # carry: the budget yesterday's end-of-day "keep" remembered for today's restore (None = no carry);
     # restore_done: the one restore decision of the day was taken (day states saved before 30 Nov 2026 lack both keys)
     return {"stack": [], "last_raise_cutoff": None, "wait": 0, "evals": [], "raises": 0, "undos": 0, "cuts": 0,
-            "manual_at": None, "start_budget": None, "carry": None, "restore_done": False}
+            "manual_at": None, "start_budget": None, "carry": None, "restore_done": False,
+            "double_done": False}
 
 
 def count_from(day_state, ad_start):
@@ -351,6 +357,7 @@ class Snap4:
     live: bool = False
     manual_recent: tuple = ()
     campaign_status: str = "ENABLED"
+    spend_usd: float = None        # day account spend in USD (for the double rule); None = unknown -> no double
 
 
 def _base_dec(s, kind):
@@ -434,6 +441,26 @@ def decide_check(cfg, s, state):
                                     + (f" / NY-day floor ${s.floor:,.2f}" if s.floor is not None else "") + ")")
                 st["wait"] = cfg.wait_checks
                 d["reason"] += f"; no raise at the next {cfg.wait_checks} check(s)" if cfg.wait_checks else ""
+    elif (cfg.double_roas > 0 and b >= cfg.double_roas and not st.get("double_done") and not waiting
+          and s.spend_usd is not None and s.spend_usd >= cfg.double_min_spend_usd):
+        # DOUBLE: once per UK day, no new-order condition; counts as a raise (an undo goes back to the budget before it)
+        want = round_dollar(s.budget * cfg.double_mult)
+        capped = cfg.max_budget > 0 and want > cfg.max_budget
+        new = max(s.budget, float(cfg.max_budget)) if capped else want
+        st["double_done"] = True
+        if abs(new - s.budget) < 0.5:
+            act, new = "hold_cap", s.budget
+            d["reason"] = f"{m}: double conditions met but the budget is already at the cap -> hold"
+        else:
+            act = "double"
+            if phase != "morning" and cfg.safe_morning and not st["restore_done"] and not \
+                    (carry and float(carry) > new + 0.5):
+                st["restore_done"] = True
+            st["stack"].append(float(s.budget)); st["raises"] += 1
+            st["last_raise_cutoff"] = key
+            d["reason"] = (f"{m}: >= {cfg.double_roas:g} on ${s.spend_usd:,.2f} day spend (>= "
+                           f"${cfg.double_min_spend_usd:,.0f}) -> double x{cfg.double_mult:g} (once today)"
+                           + (f", capped at SURF4_MAX_BUDGET ${new:,.0f}" if capped else ""))
     elif b >= cfg.raise_roas:
         if s.new_orders < cfg.min_new_orders:
             d["reason"] = f"{m}: >= {cfg.raise_roas:g} but {s.new_orders} new orders < {cfg.min_new_orders} -> hold"

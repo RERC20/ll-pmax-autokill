@@ -1442,3 +1442,40 @@ class SafeMorningBacktest(unittest.TestCase):
         log0, pd0, _ = backtest4.simulate(data, [dt.date(2026, 11, 17), dt.date(2026, 11, 18)], SCHED,
                                           backtest4.budget_path([]), "1.9", cfg=C)
         self.assertIsNone(pd0[1]["carry_in"])
+
+
+# ============================================================================================ double rule (1 Dec 2026)
+class DoubleRule(unittest.TestCase):
+    def setUp(self):
+        self.cfg = Cfg4()
+
+    def test_double_once_at_3_and_100_usd_without_new_orders(self):
+        st = rules4.new_day_state(); st["restore_done"] = True
+        d, st = rules4.decide_check(self.cfg, snap(3.2, spend=80.0, orders=0, budget=300.0, c=uk(1, 15), spend_usd=104.0), st)
+        self.assertEqual(d["action"], "double"); self.assertEqual(d["budget_after"], 600.0)
+        self.assertTrue(st["double_done"]); self.assertEqual(st["stack"][-1], 300.0)
+        # next hour, still >= 3 with spend: normal x1.5 rules (needs 2 new orders)
+        d2, st = rules4.decide_check(self.cfg, snap(3.5, spend=150.0, orders=0, budget=600.0, c=uk(1, 16), spend_usd=196.0), st)
+        self.assertEqual(d2["action"], "hold")
+        d3, st = rules4.decide_check(self.cfg, snap(3.5, spend=200.0, orders=2, budget=600.0, c=uk(1, 19), spend_usd=260.0), st)
+        self.assertEqual(d3["action"], "raise"); self.assertEqual(d3["budget_after"], 900.0)
+
+    def test_no_double_under_100_usd_or_under_3(self):
+        st = rules4.new_day_state(); st["restore_done"] = True
+        d, _ = rules4.decide_check(self.cfg, snap(3.5, spend=60.0, orders=0, budget=300.0, c=uk(1, 15), spend_usd=78.0), st)
+        self.assertNotEqual(d["action"], "double")
+        d, _ = rules4.decide_check(self.cfg, snap(2.9, spend=90.0, orders=0, budget=300.0, c=uk(1, 15), spend_usd=117.0), st)
+        self.assertNotEqual(d["action"], "double")
+        d, _ = rules4.decide_check(self.cfg, snap(3.5, spend=90.0, orders=2, budget=300.0, c=uk(1, 15)), st)
+        self.assertEqual(d["action"], "raise")   # spend_usd unknown -> no double, normal raise
+
+    def test_undo_after_double_goes_back(self):
+        st = rules4.new_day_state(); st["restore_done"] = True
+        d, st = rules4.decide_check(self.cfg, snap(3.1, spend=80.0, orders=0, budget=300.0, c=uk(1, 15), spend_usd=104.0), st)
+        d, st = rules4.decide_check(self.cfg, snap(1.5, spend=200.0, orders=0, budget=600.0, c=uk(1, 19), spend_usd=260.0), st)
+        self.assertEqual(d["action"], "undo"); self.assertEqual(d["budget_after"], 300.0)
+
+    def test_double_off_with_zero(self):
+        cfg = Cfg4(double_roas=0.0); st = rules4.new_day_state(); st["restore_done"] = True
+        d, _ = rules4.decide_check(cfg, snap(3.5, spend=90.0, orders=0, budget=300.0, c=uk(1, 15), spend_usd=117.0), st)
+        self.assertEqual(d["action"], "hold")

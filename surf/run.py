@@ -702,6 +702,7 @@ def run_v4(now_utc, cfg, live, store):
         manual = []
     snap = Snap4(cutoff=fig["cutoff"], budget=budget, spend_gbp=fig["spend_gbp"], sales_gbp=fig["sales_gbp"],
                  new_orders=fig["new_orders"], blended=fig["_blended_raw"], is_check=True, floor=floor,
+                 spend_usd=fig.get("spend_usd"),
                  problems=tuple(problems), live=live, manual_recent=tuple(manual), campaign_status=status)
     manual_today = [m for m in mev if m[0].astimezone(UK).date() == day]
     if kind == "check":
